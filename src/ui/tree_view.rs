@@ -1,5 +1,7 @@
-use crate::app::{AppMode, FlatTreeRow, JsonGraphApp, TreeRowValueKind, ViewMode};
+use crate::app::{AppMode, FlatTreeRow, HostProfile, JsonGraphApp, TreeRowValueKind};
+use crate::commands;
 use crate::graph::{parser::parse_color_swatch, PathSegment};
+use crate::platform;
 use crate::theme::{ThemePalette, Tokens};
 use crate::ui::{components, icons::Icon};
 use eframe::egui::{
@@ -98,10 +100,32 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
 
     egui::Frame::NONE.fill(palette.canvas).show(ui, |ui| {
         let count_hint = format!("{total_rows} rows");
+        let is_chrome_viewer = app.host_profile == HostProfile::ChromeViewer;
         components::panel_header(ui, "Tree Inspector", Some(&count_hint), palette, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if is_chrome_viewer {
+                // Keep top-right clear for Chrome's floating Shadow DOM toolbar.
+                let clearance = (ui.available_width() - 260.0).clamp(0.0, 360.0);
+                ui.add_space(clearance);
+            }
+
+            if app.host_profile.shows_open_in_editor()
+                && components::toolbar_button(
+                    ui,
+                    Some(Icon::ExternalLink),
+                    "Editor",
+                    false,
+                    palette,
+                    app.reduced_motion,
+                    Some("Open in Full Editor"),
+                )
+                .clicked()
+            {
+                platform::notify_host_open_editor();
+            }
 
             if app.app_mode == AppMode::Widget
+                && !is_chrome_viewer
                 && components::toolbar_button(
                     ui,
                     Some(Icon::GraphView),
@@ -113,7 +137,7 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
                 )
                 .clicked()
             {
-                app.view_mode = ViewMode::Graph;
+                commands::execute(app, commands::AppCommand::GraphView, ui.ctx());
             }
 
             if components::toolbar_button(

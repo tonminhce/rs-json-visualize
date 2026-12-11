@@ -1,9 +1,18 @@
 const path = require("path");
 const crypto = require("crypto");
 const vscode = require("vscode");
+const { DARK_TOKENS, LIGHT_TOKENS } = require("./tokens");
 
 function getNonce() {
   return crypto.randomBytes(16).toString("hex");
+}
+
+function isLightThemeActive() {
+  const kind = vscode.window.activeColorTheme.kind;
+  return (
+    kind === vscode.ColorThemeKind.Light ||
+    kind === vscode.ColorThemeKind.HighContrastLight
+  );
 }
 
 function createWebviewPanel(context, title = "RS JSON Visualize") {
@@ -35,6 +44,7 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
     )
   );
 
+  const t = isLightThemeActive() ? LIGHT_TOKENS : DARK_TOKENS;
   const nonce = getNonce();
   const cspSource = panel.webview.cspSource;
   const csp = [
@@ -59,8 +69,8 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #111214;
-      color: #90949f;
+      background: ${t.canvas};
+      color: ${t.text_muted};
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     canvas#rs_json_canvas {
@@ -77,9 +87,10 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
       align-items: center;
       justify-content: center;
       gap: 10px;
-      background: #111214;
+      padding: 16px;
+      background: ${t.canvas};
       z-index: 20;
-      transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+      transition: opacity 150ms ${t.ease};
     }
     #rs_json_loader.hidden {
       opacity: 0;
@@ -89,8 +100,8 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
       width: 48px;
       height: 40px;
       border-radius: 6px;
-      background: #191a1d;
-      border: 1px solid #34373d;
+      background: ${t.surface};
+      border: 1px solid ${t.border_default};
       display: flex;
       align-items: center;
       justify-content: center;
@@ -98,40 +109,49 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
     .edge-line {
       stroke-dasharray: 24;
       stroke-dashoffset: 24;
-      animation: draw-line 750ms cubic-bezier(0.16, 1, 0.3, 1) infinite alternate;
+      animation: draw-line 680ms ${t.ease} forwards;
+    }
+    .node-child {
+      opacity: 0;
+      animation: node-reveal 260ms ${t.ease} 240ms forwards;
     }
     @keyframes draw-line {
       to { stroke-dashoffset: 0; }
     }
+    @keyframes node-reveal {
+      to { opacity: 1; }
+    }
     #rs_json_status {
       font-size: 12px;
-      letter-spacing: 0.01em;
+      color: ${t.text_secondary};
+      letter-spacing: -0.01em;
     }
     #rs_json_error {
       display: none;
       max-width: 440px;
       padding: 12px 16px;
       border-radius: 6px;
-      background: rgba(223, 133, 133, 0.12);
-      border: 1px solid #df8585;
-      color: #df8585;
+      background: ${t.error_subtle};
+      border: 1px solid ${t.error};
+      color: ${t.error};
       font-size: 12.5px;
     }
     @media (prefers-reduced-motion: reduce) {
       #rs_json_loader { transition: none; }
       .edge-line { animation: none; stroke-dashoffset: 0; }
+      .node-child { animation: none; opacity: 1; }
     }
   </style>
 </head>
 <body>
-  <div id="rs_json_loader">
+  <div id="rs_json_loader" role="status" aria-live="polite">
     <div class="mark-box" aria-hidden="true">
       <svg width="26" height="22" viewBox="0 0 26 22" fill="none">
-        <line class="edge-line" x1="6" y1="11" x2="20" y2="5" stroke="#41454e" stroke-width="1.6" stroke-linecap="round"/>
-        <line class="edge-line" x1="6" y1="11" x2="20" y2="17" stroke="#41454e" stroke-width="1.6" stroke-linecap="round"/>
-        <circle cx="6" cy="11" r="2.6" fill="#aabaf1"/>
-        <circle cx="20" cy="5" r="2.3" fill="#86b99a"/>
-        <circle cx="20" cy="17" r="2.3" fill="#d3b285"/>
+        <line class="edge-line" x1="6" y1="11" x2="20" y2="5" stroke="${t.border_strong}" stroke-width="1.6" stroke-linecap="round"/>
+        <line class="edge-line" x1="6" y1="11" x2="20" y2="17" stroke="${t.border_strong}" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="6" cy="11" r="2.6" fill="${t.accent}"/>
+        <circle class="node-child" cx="20" cy="5" r="2.3" fill="${t.success}"/>
+        <circle class="node-child" cx="20" cy="17" r="2.3" fill="${t.warning}"/>
       </svg>
     </div>
     <div id="rs_json_status">Initializing RS JSON Visualize...</div>

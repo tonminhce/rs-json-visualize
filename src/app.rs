@@ -1,3 +1,4 @@
+use crate::commands;
 use crate::export::ExportConfig;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::{copy_graph_to_clipboard, save_export_image};
@@ -11,7 +12,10 @@ use crate::graph::{
     prune_collapsed_paths, GraphData, LayoutDirection, PathSegment,
 };
 use crate::motion::IntroAnimation;
-use crate::platform::{self, HostDocumentUpdate, ImportedLocalFile};
+use crate::platform::{
+    self, DocumentReadyReport, HostDocumentUpdate, HostInboundMessage, HostPreferencesUpdate,
+    ImportedLocalFile,
+};
 use crate::theme::{apply_egui_visuals, ThemePalette};
 use crate::tools::{
     schema::{default_sample_schema, validate_schema, SchemaError},
@@ -38,6 +42,84 @@ type ImportUrlRx = Receiver<Result<(String, Option<FileFormat>), String>>;
 pub enum AppMode {
     Editor,
     Widget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostProfile {
+    DesktopEditor,
+    WebEditor,
+    EmbeddedWidget,
+    ChromeViewer,
+    ChromeFullEditor,
+    VsCodePreview,
+}
+
+impl HostProfile {
+    #[inline]
+    pub fn app_mode(self) -> AppMode {
+        match self {
+            HostProfile::DesktopEditor | HostProfile::WebEditor | HostProfile::ChromeFullEditor => {
+                AppMode::Editor
+            }
+            HostProfile::EmbeddedWidget
+            | HostProfile::ChromeViewer
+            | HostProfile::VsCodePreview => AppMode::Widget,
+        }
+    }
+
+    #[inline]
+    pub fn has_source_editor(self) -> bool {
+        matches!(
+            self,
+            HostProfile::DesktopEditor | HostProfile::WebEditor | HostProfile::ChromeFullEditor
+        )
+    }
+
+    #[inline]
+    pub fn has_top_toolbar(self) -> bool {
+        self.has_source_editor()
+    }
+
+    #[inline]
+    pub fn has_status_bar(self) -> bool {
+        matches!(
+            self,
+            HostProfile::DesktopEditor
+                | HostProfile::WebEditor
+                | HostProfile::ChromeFullEditor
+                | HostProfile::ChromeViewer
+                | HostProfile::VsCodePreview
+        )
+    }
+
+    #[inline]
+    pub fn allows_inline_node_edit(self) -> bool {
+        self.has_source_editor()
+    }
+
+    #[inline]
+    pub fn shows_open_in_editor(self) -> bool {
+        self == HostProfile::ChromeViewer
+    }
+
+    /// Top-right canvas inset reserved for Chrome's floating Shadow DOM toolbar.
+    #[inline]
+    pub fn top_right_toolbar_clearance(self) -> f32 {
+        if self == HostProfile::ChromeViewer {
+            50.0
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DocumentLoadState {
+    AwaitingHost,
+    Preparing,
+    Ready,
+    Empty,
+    Invalid(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +170,7 @@ pub struct HistorySnapshot {
 pub struct EditorGalleyCache {
     pub format: FileFormat,
     pub dark_mode: bool,
+    pub font_size_bits: u32,
     pub wrap_width_bits: u32,
     pub galley: Arc<Galley>,
 }
@@ -116,11 +199,19 @@ pub struct FlatTreeRow {
 
 pub struct ParseJobResult {
     pub gen_id: u64,
+    pub is_empty: bool,
     pub value_result: Result<Value, String>,
     pub graph: Option<Arc<GraphData>>,
     pub collapsed: HashSet<Vec<PathSegment>>,
     pub layout: Option<Arc<LayoutResult>>,
     pub auto_collapsed_count: Option<usize>,
+}
+
+pub struct InspectorPreviewCache {
+    pub doc_version: u64,
+    pub node_id: usize,
+    pub pretty_json: String,
+    pub truncated: bool,
 }
 
 pub struct JsonGraphApp {
@@ -147,7 +238,9 @@ pub struct JsonGraphApp {
     pub parse_rx: Option<Receiver<ParseJobResult>>,
 
     pub dark_mode: bool,
-    pub last_applied_dark: Option<bool>,
+    pub ui_font_size: f32,
+    pub code_font_size: f32,
+    pub last_applied_style_key: Option<(bool, u32, u32)>,
     pub live_transform: bool,
     pub zoom_on_scroll: bool,
     pub rulers_enabled: bool,
@@ -162,6 +255,7 @@ pub struct JsonGraphApp {
     pub preferences_open: bool,
     pub reduced_motion: bool,
     pub inspector_open: bool,
+    pub inspector_preview_cache: Option<InspectorPreviewCache>,
     pub command_palette_open: bool,
     pub command_palette_focus_req: bool,
     pub command_palette_query: String,
@@ -212,7 +306,12 @@ pub struct JsonGraphApp {
     pub node_edit_error: Option<String>,
 
     pub app_mode: AppMode,
-    pub host_rx: Option<Receiver<HostDocumentUpdate>>,
+    pub host_profile: HostProfile,
+    pub load_state: DocumentLoadState,
+    pub host_hidden: bool,
+    pub last_host_revision: Option<u64>,
+    pub pending_doc_ready_emit: bool,
+    pub host_rx: Option<Receiver<HostInboundMessage>>,
     pub file_import_rx: Option<Receiver<Result<ImportedLocalFile, String>>>,
 
     pub import_url: String,
@@ -252,55 +351,107 @@ pub struct JsonGraphApp {
 
 impl JsonGraphApp {
     pub fn new(screenshot_path: Option<PathBuf>) -> Self {
-        Self::new_with_options(AppMode::Editor, screenshot_path, None, true, false)
+        Self::new_with_profile(
+            HostProfile::DesktopEditor,
+            screenshot_path,
+            None,
+            true,
+            false,
+            false,
+        )
     }
 
     pub fn new_with_options(
         app_mode: AppMode,
         screenshot_path: Option<PathBuf>,
-        host_rx: Option<Receiver<HostDocumentUpdate>>,
+        host_rx: Option<Receiver<HostInboundMessage>>,
         dark_mode: bool,
         show_welcome: bool,
     ) -> Self {
-        let mut app = Self::new_with_mode(app_mode, screenshot_path, host_rx);
-        app.dark_mode = dark_mode;
-        if show_welcome {
-            app.intro.trigger();
-        }
-        app
+        let profile = match app_mode {
+            AppMode::Editor => HostProfile::DesktopEditor,
+            AppMode::Widget => HostProfile::EmbeddedWidget,
+        };
+        Self::new_with_profile(
+            profile,
+            screenshot_path,
+            host_rx,
+            dark_mode,
+            show_welcome,
+            false,
+        )
     }
 
-    pub fn new_web(mode: AppMode, host_rx: Receiver<HostDocumentUpdate>) -> Self {
-        let mut app = Self::new_with_mode(mode, None, Some(host_rx));
-        if mode == AppMode::Widget {
-            app.editor_collapsed = true;
-            app.selected_node_id = None;
-            app.selected_lineage_nodes.clear();
-            app.inspector_open = false;
-        }
-        app
+    pub fn new_web(mode: AppMode, host_rx: Receiver<HostInboundMessage>) -> Self {
+        let profile = match mode {
+            AppMode::Editor => HostProfile::WebEditor,
+            AppMode::Widget => HostProfile::EmbeddedWidget,
+        };
+        Self::new_web_with_profile(profile, true, false, host_rx)
     }
 
-    fn new_with_mode(
-        app_mode: AppMode,
-        screenshot_path: Option<PathBuf>,
-        host_rx: Option<Receiver<HostDocumentUpdate>>,
+    pub fn new_web_with_profile(
+        profile: HostProfile,
+        dark_mode: bool,
+        defer_initial_doc: bool,
+        host_rx: Receiver<HostInboundMessage>,
     ) -> Self {
-        let initial_text = default_sample_json();
-        let initial_lines = count_lines(&initial_text);
-        let initial_value = content_to_value(&initial_text, FileFormat::Json).ok();
-        let initial_graph = Arc::new(initial_value.as_ref().map(parse_graph).unwrap_or_default());
-        let collapsed = HashSet::new();
-        let layout = Arc::new(compute_layout(
-            &initial_graph,
-            &collapsed,
-            LayoutDirection::Right,
-        ));
+        Self::new_with_profile(
+            profile,
+            None,
+            Some(host_rx),
+            dark_mode,
+            false,
+            defer_initial_doc,
+        )
+    }
+
+    pub fn new_with_profile(
+        host_profile: HostProfile,
+        screenshot_path: Option<PathBuf>,
+        host_rx: Option<Receiver<HostInboundMessage>>,
+        dark_mode: bool,
+        show_welcome: bool,
+        defer_initial_doc: bool,
+    ) -> Self {
+        let app_mode = host_profile.app_mode();
+        let (initial_text, initial_lines, initial_value, initial_graph, layout, load_state, sel_id) =
+            if defer_initial_doc {
+                (
+                    String::new(),
+                    1,
+                    None,
+                    Arc::new(GraphData::default()),
+                    Arc::new(LayoutResult::default()),
+                    DocumentLoadState::AwaitingHost,
+                    None,
+                )
+            } else {
+                let sample = default_sample_json();
+                let lines = count_lines(&sample);
+                let val = content_to_value(&sample, FileFormat::Json).ok();
+                let g = Arc::new(val.as_ref().map(parse_graph).unwrap_or_default());
+                let l = Arc::new(compute_layout(&g, &HashSet::new(), LayoutDirection::Right));
+                let default_sel = if app_mode == AppMode::Widget {
+                    None
+                } else {
+                    Some(1)
+                };
+                (
+                    sample,
+                    lines,
+                    val,
+                    g,
+                    l,
+                    DocumentLoadState::Ready,
+                    default_sel,
+                )
+            };
 
         let mut app = Self {
             text: initial_text,
             format: FileFormat::Json,
-            doc_version: 1,
+            doc_version: if defer_initial_doc { 0 } else { 1 },
             cached_line_count: initial_lines,
             editor_galley_cache: None,
             editor_cursor_line: Some(0),
@@ -316,8 +467,10 @@ impl JsonGraphApp {
             parse_gen: 1,
             parse_in_flight: false,
             parse_rx: None,
-            dark_mode: true,
-            last_applied_dark: None,
+            dark_mode,
+            ui_font_size: crate::theme::Tokens::FONT_BODY,
+            code_font_size: crate::theme::Tokens::FONT_BODY,
+            last_applied_style_key: None,
             live_transform: true,
             zoom_on_scroll: false,
             rulers_enabled: true,
@@ -326,27 +479,28 @@ impl JsonGraphApp {
             auto_collapse_threshold: 1500,
             view_mode: ViewMode::Graph,
             direction: LayoutDirection::Right,
-            editor_collapsed: false,
+            editor_collapsed: !host_profile.has_source_editor(),
             is_fullscreen: false,
             preferences_open: false,
             reduced_motion: false,
             inspector_open: false,
+            inspector_preview_cache: None,
             command_palette_open: false,
             command_palette_focus_req: false,
             command_palette_query: String::new(),
             command_palette_idx: 0,
             intro: IntroAnimation::default(),
-            collapsed_paths: collapsed,
+            collapsed_paths: HashSet::new(),
             pan: Vec2::ZERO,
             zoom: 1.0,
             target_pan: Vec2::ZERO,
             target_zoom: 1.0,
             camera_animating: false,
             lod_tier: 2,
-            needs_fit_on_next_rect: true,
+            needs_fit_on_next_rect: !defer_initial_doc,
             last_canvas_rect: None,
             pending_pin_collapse: None,
-            selected_node_id: Some(1),
+            selected_node_id: sel_id,
             selected_lineage_nodes: HashSet::new(),
             selected_tree_idx: None,
             copied_feedback: None,
@@ -369,6 +523,11 @@ impl JsonGraphApp {
             node_edit_buffer: String::new(),
             node_edit_error: None,
             app_mode,
+            host_profile,
+            load_state,
+            host_hidden: false,
+            last_host_revision: None,
+            pending_doc_ready_emit: !defer_initial_doc,
             host_rx,
             file_import_rx: None,
             import_url: String::new(),
@@ -395,6 +554,9 @@ impl JsonGraphApp {
             #[cfg(not(target_arch = "wasm32"))]
             screenshot_saved: false,
         };
+        if show_welcome {
+            app.intro.trigger();
+        }
         app.rebuild_lineage();
         app
     }
@@ -415,6 +577,42 @@ impl JsonGraphApp {
         self.doc_version = self.doc_version.wrapping_add(1);
         self.cached_line_count = count_lines(&self.text);
         self.editor_galley_cache = None;
+        self.inspector_preview_cache = None;
+    }
+
+    /// Returns cached pretty-printed JSON for the inspector (bounded at 256 KiB to keep UI responsive).
+    pub fn cached_node_json_preview(
+        &mut self,
+        node_id: usize,
+        path: &[PathSegment],
+    ) -> (String, bool) {
+        if let Some(cache) = &self.inspector_preview_cache {
+            if cache.doc_version == self.doc_version && cache.node_id == node_id {
+                return (cache.pretty_json.clone(), cache.truncated);
+            }
+        }
+        let raw = if let Some(v) = self.get_value_at_path(path) {
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string())
+        } else {
+            "{}".to_string()
+        };
+        const MAX_PREVIEW_BYTES: usize = 262_144;
+        let (pretty, truncated) = if raw.len() > MAX_PREVIEW_BYTES {
+            let mut cut = MAX_PREVIEW_BYTES;
+            while cut > 0 && !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (raw[..cut].to_string(), true)
+        } else {
+            (raw, false)
+        };
+        self.inspector_preview_cache = Some(InspectorPreviewCache {
+            doc_version: self.doc_version,
+            node_id,
+            pretty_json: pretty.clone(),
+            truncated,
+        });
+        (pretty, truncated)
     }
 
     pub fn schedule_live_reparse(&mut self) {
@@ -594,6 +792,20 @@ impl JsonGraphApp {
             return;
         }
         self.parse_in_flight = false;
+        self.pending_doc_ready_emit = true;
+        if res.is_empty {
+            self.parse_error = None;
+            self.parsed_value = None;
+            self.schema_errors.clear();
+            self.graph = Arc::new(GraphData::default());
+            self.layout = Arc::new(LayoutResult::default());
+            self.collapsed_paths.clear();
+            self.selected_node_id = None;
+            self.selected_lineage_nodes.clear();
+            self.tree_dirty = true;
+            self.load_state = DocumentLoadState::Empty;
+            return;
+        }
         match res.value_result {
             Ok(val) => {
                 self.parse_error = None;
@@ -606,6 +818,7 @@ impl JsonGraphApp {
                     self.layout = l;
                 }
                 self.parsed_value = Some(val);
+                self.load_state = DocumentLoadState::Ready;
                 self.tree_dirty = true;
                 self.rebuild_lineage();
                 self.recompute_search_matches(false);
@@ -622,8 +835,9 @@ impl JsonGraphApp {
                 }
             }
             Err(err) => {
-                self.parse_error = Some(err);
+                self.parse_error = Some(err.clone());
                 self.schema_errors.clear();
+                self.load_state = DocumentLoadState::Invalid(err);
             }
         }
     }
@@ -1199,44 +1413,126 @@ impl JsonGraphApp {
         }
     }
 
-    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        // 0. Incoming host messages (Chrome extension / VS Code extension / widget postMessage)
-        let mut host_updates = Vec::new();
-        if let Some(rx) = &self.host_rx {
-            while let Ok(upd) = rx.try_recv() {
-                host_updates.push(upd);
+    pub fn apply_host_document_update(&mut self, upd: HostDocumentUpdate) {
+        let mut need_relayout = false;
+        if let Some(dark) = upd.dark_mode {
+            self.dark_mode = dark;
+        }
+        if let Some(dir) = upd.direction {
+            if self.direction != dir {
+                self.direction = dir;
+                need_relayout = true;
             }
         }
-        for upd in host_updates {
-            let mut need_relayout = false;
-            if let Some(dark) = upd.dark_mode {
-                self.dark_mode = dark;
-            }
-            if let Some(dir) = upd.direction {
-                if self.direction != dir {
-                    self.direction = dir;
-                    need_relayout = true;
+        if let Some(thresh) = upd.auto_collapse_threshold {
+            self.auto_collapse_threshold = thresh;
+        }
+        if let Some(new_text) = upd.text {
+            let same_revision = upd.revision.is_some()
+                && upd.revision == self.last_host_revision
+                && self.text == new_text
+                && self.doc_version > 0;
+            if same_revision {
+                if need_relayout {
+                    self.relayout_only();
                 }
-            }
-            if let Some(thresh) = upd.auto_collapse_threshold {
-                self.auto_collapse_threshold = thresh;
-            }
-            if let Some(new_text) = upd.text {
-                let fmt = upd
-                    .format
-                    .unwrap_or_else(|| detect_format_from_text(&new_text));
-                self.collapsed_paths.clear();
-                self.text = new_text;
-                self.format = fmt;
-                self.tree_initialized = false;
-                self.on_text_edited();
-                self.reparse_and_relayout(upd.fit_view);
-            } else if need_relayout {
-                self.relayout_only();
                 if upd.fit_view {
                     self.fit_view(false);
                 }
+                if !self.parse_in_flight {
+                    self.pending_doc_ready_emit = true;
+                }
+                return;
             }
+
+            let fmt = upd
+                .format
+                .unwrap_or_else(|| detect_format_from_text(&new_text));
+            self.last_host_revision = upd.revision.or(Some(self.doc_version.wrapping_add(1)));
+            self.load_state = DocumentLoadState::Preparing;
+            self.collapsed_paths.clear();
+            self.text = new_text;
+            self.format = fmt;
+            self.tree_initialized = false;
+            self.on_text_edited();
+            self.reparse_and_relayout(upd.fit_view);
+            self.pending_doc_ready_emit = true;
+        } else if need_relayout {
+            self.relayout_only();
+            if upd.fit_view {
+                self.fit_view(false);
+            }
+        }
+    }
+
+    pub fn apply_preferences_update(&mut self, prefs: HostPreferencesUpdate) {
+        let mut need_relayout = false;
+        if let Some(dark) = prefs.dark_mode {
+            self.dark_mode = dark;
+        }
+        if let Some(dir) = prefs.direction {
+            if self.direction != dir {
+                self.direction = dir;
+                need_relayout = true;
+            }
+        }
+        if let Some(thresh) = prefs.auto_collapse_threshold {
+            self.auto_collapse_threshold = thresh;
+        }
+        if let Some(m) = prefs.show_minimap {
+            self.show_minimap = m;
+        }
+        if let Some(z) = prefs.zoom_on_scroll {
+            self.zoom_on_scroll = z;
+        }
+        if let Some(r) = prefs.reduced_motion {
+            self.reduced_motion = r;
+        }
+        if let Some(ui_sz) = prefs.ui_font_size {
+            self.ui_font_size = ui_sz.clamp(11.0, 16.0);
+        }
+        if let Some(code_sz) = prefs.code_font_size {
+            self.code_font_size = code_sz.clamp(11.0, 18.0);
+        }
+        if let Some(auto_col) = prefs.large_doc_auto_collapse {
+            self.partial_render_enabled = auto_col;
+        }
+        if need_relayout && !self.graph.nodes.is_empty() {
+            self.relayout_only();
+        }
+    }
+
+    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // 0. Incoming host messages (Chrome extension / VS Code extension / widget postMessage)
+        let mut host_messages = Vec::new();
+        if let Some(rx) = &self.host_rx {
+            while let Ok(msg) = rx.try_recv() {
+                host_messages.push(msg);
+            }
+        }
+        let had_host_msgs = !host_messages.is_empty();
+        for msg in host_messages {
+            match msg {
+                HostInboundMessage::Load(upd) => self.apply_host_document_update(upd),
+                HostInboundMessage::Preferences(prefs) => self.apply_preferences_update(prefs),
+                HostInboundMessage::ViewMode(mode) => {
+                    self.view_mode = mode;
+                }
+                HostInboundMessage::Visibility(visible) => {
+                    let was_hidden = self.host_hidden;
+                    self.host_hidden = !visible;
+                    if was_hidden && visible {
+                        ctx.request_repaint();
+                    }
+                }
+                HostInboundMessage::Action(act) => {
+                    if let Some(cmd) = commands::from_host_action(&act) {
+                        commands::execute(self, cmd, ctx);
+                    }
+                }
+            }
+        }
+        if had_host_msgs && !self.host_hidden {
             ctx.request_repaint();
         }
 
@@ -1449,6 +1745,7 @@ impl JsonGraphApp {
             }
         }
 
+        let mut dispatch_cmd: Option<commands::AppCommand> = None;
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
                 self.command_palette_open = !self.command_palette_open;
@@ -1459,20 +1756,19 @@ impl JsonGraphApp {
                 }
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::I) {
-                self.inspector_open = !self.inspector_open;
+                dispatch_cmd = Some(commands::AppCommand::ToggleInspector);
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) {
-                self.search_open = true;
-                self.search_focus_requested = true;
+                dispatch_cmd = Some(commands::AppCommand::SearchNodes);
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
-                self.active_modal = Some(ActiveModal::Export);
+                dispatch_cmd = Some(commands::AppCommand::ExportImage);
             }
             if i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 egui::Key::D,
             ) {
-                self.rotate_direction();
+                dispatch_cmd = Some(commands::AppCommand::RotateLayout);
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
                 || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
@@ -1484,10 +1780,10 @@ impl JsonGraphApp {
             }
             if !wants_kb && !self.command_palette_open && !self.intro.active {
                 if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Num1) {
-                    self.focus_root_node();
+                    dispatch_cmd = Some(commands::AppCommand::FocusRoot);
                 }
                 if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Num2) {
-                    self.fit_view(true);
+                    dispatch_cmd = Some(commands::AppCommand::FitGraph);
                 }
                 if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
                     self.undo();
@@ -1513,6 +1809,9 @@ impl JsonGraphApp {
                 }
             }
         });
+        if let Some(cmd) = dispatch_cmd {
+            commands::execute(self, cmd, ctx);
+        }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1599,27 +1898,45 @@ impl eframe::App for JsonGraphApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_count += 1;
 
-        if self.last_applied_dark != Some(self.dark_mode) {
+        self.poll_background_tasks(ctx);
+
+        // Suspend rendering & timers when Chrome Raw mode or hidden host panel conceals the canvas.
+        if self.host_hidden && self.screenshot_path.is_none() {
+            return;
+        }
+
+        let style_key = (
+            self.dark_mode,
+            self.ui_font_size.to_bits(),
+            self.code_font_size.to_bits(),
+        );
+        if self.last_applied_style_key != Some(style_key) {
             let palette = self.palette();
-            apply_egui_visuals(ctx, self.dark_mode, &palette);
-            self.last_applied_dark = Some(self.dark_mode);
+            apply_egui_visuals(
+                ctx,
+                self.dark_mode,
+                &palette,
+                self.ui_font_size,
+                self.code_font_size,
+            );
+            self.last_applied_style_key = Some(style_key);
             self.editor_galley_cache = None;
             self.tree_dirty = true;
         }
 
         let palette = self.palette();
 
-        self.poll_background_tasks(ctx);
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
-        if self.app_mode == AppMode::Editor {
+        if self.host_profile.has_top_toolbar() {
             top_bar::show(self, ctx, &palette);
+        }
+        if self.host_profile.has_status_bar() {
             status_bar::show(self, ctx, &palette);
-
-            if !self.editor_collapsed {
-                code_editor::show(self, ctx, &palette);
-            }
+        }
+        if self.host_profile.has_source_editor() && !self.editor_collapsed {
+            code_editor::show(self, ctx, &palette);
         }
 
         inspector::show(self, ctx, &palette);
@@ -1631,7 +1948,7 @@ impl eframe::App for JsonGraphApp {
                 ViewMode::Tree => tree_view::show(self, ui, &palette),
             });
 
-        if self.app_mode == AppMode::Editor && self.editor_collapsed {
+        if self.host_profile.has_source_editor() && self.editor_collapsed {
             code_editor::show_reopen_tab(self, ctx, &palette);
         }
 
@@ -1681,24 +1998,56 @@ impl eframe::App for JsonGraphApp {
                             .stroke(egui::Stroke::new(1.0_f32, border))
                             .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (ir, _) = ui.allocate_exact_size(
-                                        Vec2::splat(14.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    icons::draw_icon(ui.painter(), ir, icon, icon_col);
-                                    ui.label(
-                                        egui::RichText::new(&toast.text)
-                                            .color(palette.text_primary)
-                                            .size(12.0),
-                                    );
-                                });
+                                let galley = ui.painter().layout_no_wrap(
+                                    toast.text.clone(),
+                                    egui::FontId::proportional(12.0),
+                                    palette.text_primary,
+                                );
+                                let row_w = (14.0 + 6.0 + galley.size().x).ceil();
+                                let row_h = galley.size().y.max(16.0).ceil();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::draw_icon(ui.painter(), ir, icon, icon_col);
+                                        ui.label(
+                                            egui::RichText::new(&toast.text)
+                                                .color(palette.text_primary)
+                                                .size(12.0),
+                                        );
+                                    },
+                                );
                             });
                     });
                 ctx.request_repaint_after(Duration::from_millis(120));
             } else {
                 self.toast = None;
             }
+        }
+
+        if self.pending_doc_ready_emit
+            && !self.parse_in_flight
+            && !matches!(
+                self.load_state,
+                DocumentLoadState::AwaitingHost | DocumentLoadState::Preparing
+            )
+        {
+            self.pending_doc_ready_emit = false;
+            let report = DocumentReadyReport {
+                revision: self.last_host_revision.unwrap_or(self.doc_version),
+                valid: self.load_state == DocumentLoadState::Ready && self.parse_error.is_none(),
+                node_count: self.graph.nodes.len(),
+                edge_count: self.layout.edges.len(),
+                visible_nodes: self.layout.visible_nodes.len(),
+                layout_ms: self.layout.layout_ms as f32,
+                error: self.parse_error.clone(),
+            };
+            platform::notify_host_document_ready(&report);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1715,6 +2064,17 @@ fn run_parse_job(
     partial_render_enabled: bool,
     auto_collapse_threshold: usize,
 ) -> ParseJobResult {
+    if text.trim().is_empty() {
+        return ParseJobResult {
+            gen_id,
+            is_empty: true,
+            value_result: Err(String::new()),
+            graph: None,
+            collapsed: HashSet::new(),
+            layout: None,
+            auto_collapsed_count: None,
+        };
+    }
     match content_to_value(text, format) {
         Ok(val) => {
             let mut collapsed = existing_collapsed.clone();
@@ -1739,6 +2099,7 @@ fn run_parse_job(
             let layout = compute_layout(&graph, &collapsed, direction);
             ParseJobResult {
                 gen_id,
+                is_empty: false,
                 value_result: Ok(val),
                 graph: Some(Arc::new(graph)),
                 collapsed,
@@ -1748,6 +2109,7 @@ fn run_parse_job(
         }
         Err(err) => ParseJobResult {
             gen_id,
+            is_empty: false,
             value_result: Err(err),
             graph: None,
             collapsed: existing_collapsed.clone(),
@@ -1814,5 +2176,100 @@ fn set_value_at_path(root: &mut Value, path: &[PathSegment], new_val: Value) -> 
             }
         }
         _ => Err("Target parent container mismatch".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_profile_capabilities_match_targets() {
+        assert!(HostProfile::DesktopEditor.has_source_editor());
+        assert!(HostProfile::WebEditor.has_top_toolbar());
+        assert!(HostProfile::ChromeFullEditor.allows_inline_node_edit());
+
+        assert!(!HostProfile::ChromeViewer.has_source_editor());
+        assert!(!HostProfile::ChromeViewer.allows_inline_node_edit());
+        assert!(HostProfile::ChromeViewer.has_status_bar());
+        assert!(HostProfile::ChromeViewer.shows_open_in_editor());
+        assert!(HostProfile::ChromeViewer.top_right_toolbar_clearance() >= 40.0);
+
+        assert!(!HostProfile::EmbeddedWidget.has_status_bar());
+        assert!(HostProfile::VsCodePreview.has_status_bar());
+    }
+
+    #[test]
+    fn deferred_chrome_viewer_starts_empty_without_sample_flash() {
+        let app = JsonGraphApp::new_with_profile(
+            HostProfile::ChromeViewer,
+            None,
+            None,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(app.load_state, DocumentLoadState::AwaitingHost);
+        assert!(app.text.is_empty());
+        assert!(app.graph.nodes.is_empty());
+        assert!(!app.pending_doc_ready_emit);
+    }
+
+    #[test]
+    fn preferences_update_preserves_document_camera_and_selection() {
+        let mut app = JsonGraphApp::new(None);
+        app.pan = Vec2::new(140.0, -75.0);
+        app.zoom = 1.45;
+        app.selected_node_id = Some(1);
+        let version_before = app.doc_version;
+
+        app.apply_preferences_update(HostPreferencesUpdate {
+            dark_mode: Some(false),
+            ui_font_size: Some(15.0),
+            code_font_size: Some(14.0),
+            show_minimap: Some(false),
+            reduced_motion: Some(true),
+            ..Default::default()
+        });
+
+        assert!(!app.dark_mode);
+        assert_eq!(app.doc_version, version_before);
+        assert_eq!(app.pan, Vec2::new(140.0, -75.0));
+        assert_eq!(app.zoom, 1.45);
+        assert_eq!(app.selected_node_id, Some(1));
+        assert!(!app.show_minimap);
+        assert!(app.reduced_motion);
+    }
+
+    #[test]
+    fn identical_host_revision_skips_redundant_reparse() {
+        let mut app = JsonGraphApp::new(None);
+        app.apply_host_document_update(HostDocumentUpdate {
+            text: Some("{\"a\": 1}".to_string()),
+            format: Some(FileFormat::Json),
+            revision: Some(42),
+            fit_view: false,
+            ..Default::default()
+        });
+        let ver_after_first = app.doc_version;
+
+        app.apply_host_document_update(HostDocumentUpdate {
+            text: Some("{\"a\": 1}".to_string()),
+            format: Some(FileFormat::Json),
+            revision: Some(42),
+            fit_view: false,
+            ..Default::default()
+        });
+        assert_eq!(app.doc_version, ver_after_first);
+    }
+
+    #[test]
+    fn intro_animation_settles_without_idle_repaints() {
+        let ctx = egui::Context::default();
+        let mut intro = IntroAnimation::default();
+        intro.trigger();
+        let p = intro.progress(&ctx, true);
+        assert_eq!(p, 1.0);
+        assert!(intro.completed);
     }
 }

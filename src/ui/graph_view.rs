@@ -1,4 +1,5 @@
-use crate::app::{ActiveModal, AppMode, JsonGraphApp, SearchMatch, ViewMode};
+use crate::app::{ActiveModal, AppMode, DocumentLoadState, JsonGraphApp, SearchMatch, ViewMode};
+use crate::commands;
 use crate::graph::{
     parser::{
         COLLAPSE_GUTTER_WIDTH, COLOR_PREVIEW_WIDTH, HEADER_HEIGHT, KEY_VALUE_GAP, NODE_PAD_X,
@@ -6,6 +7,7 @@ use crate::graph::{
     PathSegment, RowKind,
 };
 use crate::motion;
+use crate::platform;
 use crate::theme::{medium_font, ThemePalette, Tokens};
 use crate::ui::{
     components,
@@ -22,6 +24,23 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
 
     if app.needs_fit_on_next_rect && canvas_rect.width() > 20.0 && canvas_rect.height() > 20.0 {
         app.fit_view(false);
+    }
+
+    // Defer rendering empty state while Chrome/VS Code host finishes pushing first payload.
+    if matches!(
+        app.load_state,
+        DocumentLoadState::AwaitingHost | DocumentLoadState::Preparing
+    ) {
+        let painter = ui.painter_at(canvas_rect);
+        draw_grid(
+            &painter,
+            canvas_rect,
+            app.pan,
+            app.zoom,
+            palette,
+            app.rulers_enabled,
+        );
+        return;
     }
 
     // Empty / invalid document state inside graph canvas
@@ -373,21 +392,7 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
             };
             let cnt_galley =
                 node_clip.layout_no_wrap(cnt_txt, header_meta_font.clone(), palette.text_muted);
-            let cnt_x = s_rect.max.x - NODE_PAD_X * zoom - cnt_galley.size().x;
-            node_clip.galley(
-                Pos2::new(cnt_x, s_rect.min.y + (hdr_h - cnt_galley.size().y) * 0.5),
-                cnt_galley,
-                Color32::TRANSPARENT,
-            );
-
-            let title_clip = node_clip.with_clip_rect(
-                Rect::from_min_max(
-                    Pos2::new(s_rect.min.x, s_rect.min.y),
-                    Pos2::new((cnt_x - 6.0 * zoom).max(s_rect.min.x + 10.0), div_y),
-                )
-                .intersect(canvas_rect),
-            );
-            let title_galley = title_clip.layout_no_wrap(
+            let title_galley = node_clip.layout_no_wrap(
                 node.title.clone(),
                 header_title_font.clone(),
                 if is_selected {
@@ -396,9 +401,32 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
                     palette.text_secondary
                 },
             );
+            let pad_x = NODE_PAD_X * zoom;
+            let inner_w = (s_rect.width() - pad_x * 2.0).max(0.0);
+            let show_key_count =
+                inner_w >= title_galley.size().x + cnt_galley.size().x + 10.0 * zoom;
+            let title_max_x = if show_key_count {
+                let cnt_x = s_rect.max.x - pad_x - cnt_galley.size().x;
+                node_clip.galley(
+                    Pos2::new(cnt_x, s_rect.min.y + (hdr_h - cnt_galley.size().y) * 0.5),
+                    cnt_galley,
+                    Color32::TRANSPARENT,
+                );
+                (cnt_x - 6.0 * zoom).max(s_rect.min.x + 10.0)
+            } else {
+                s_rect.max.x - pad_x
+            };
+
+            let title_clip = node_clip.with_clip_rect(
+                Rect::from_min_max(
+                    Pos2::new(s_rect.min.x, s_rect.min.y),
+                    Pos2::new(title_max_x, div_y),
+                )
+                .intersect(canvas_rect),
+            );
             title_clip.galley(
                 Pos2::new(
-                    s_rect.min.x + NODE_PAD_X * zoom,
+                    s_rect.min.x + pad_x,
                     s_rect.min.y + (hdr_h - title_galley.size().y) * 0.5,
                 ),
                 title_galley,
@@ -625,6 +653,65 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
         painter.rect_stroke(s_rect, radius, border_stroke, StrokeKind::Inside);
     }
 
+    // Handle hovered truncated row tooltip (only inspects the single hovered node)
+    if lod_tier == 2 {
+        if let (Some(nid), Some(ptr)) = (hovered_node_id, pointer_pos) {
+            if hovered_collapse.is_none() && !canvas_resp.dragged() {
+                if let (Some(node), Some(w_rect)) = (app.graph.node(nid), app.layout.rect_of(nid)) {
+                    let s_rect = Rect::from_min_size(to_screen(w_rect.min), w_rect.size() * zoom);
+                    for (idx, row) in node.rows.iter().enumerate() {
+                        let row_top = center.y + (node.row_top_y(w_rect, idx) - pan.y) * zoom;
+                        let row_h = if node.is_single_value {
+                            s_rect.height()
+                        } else {
+                            crate::graph::parser::ROW_HEIGHT * zoom
+                        };
+                        let row_rect = Rect::from_min_size(
+                            Pos2::new(s_rect.min.x, row_top),
+                            Vec2::new(s_rect.width(), row_h),
+                        );
+                        if row_rect.contains(ptr) && row.display_value.chars().count() > 48 {
+                            let full: String = row.display_value.chars().take(600).collect();
+                            let truncated = row.display_value.chars().count() > 600;
+                            egui::show_tooltip_at_pointer(
+                                ui.ctx(),
+                                ui.layer_id(),
+                                egui::Id::new("node_row_full_tip"),
+                                |ui| {
+                                    ui.set_max_width(360.0);
+                                    if let Some(k) = &row.key {
+                                        ui.label(
+                                            egui::RichText::new(k)
+                                                .font(FontId::monospace(Tokens::FONT_META))
+                                                .color(palette.syn_key),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(if truncated {
+                                            format!("{full}...")
+                                        } else {
+                                            full
+                                        })
+                                        .font(FontId::monospace(Tokens::FONT_META))
+                                        .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Click node to inspect or copy full value",
+                                        )
+                                        .font(FontId::proportional(10.5))
+                                        .color(palette.text_muted),
+                                    );
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Handle clicks & double clicks on canvas
     if canvas_resp.double_clicked() {
         if let Some(nid) = hovered_node_id {
@@ -646,8 +733,8 @@ pub fn show(app: &mut JsonGraphApp, ui: &mut egui::Ui, palette: &ThemePalette) {
     // 3. Breadcrumb navigation for currently selected node
     draw_breadcrumbs(app, ui.ctx(), canvas_rect, palette);
 
-    // 4. Compact telemetry pill ONLY in Widget mode (Editor mode displays metrics in status bar)
-    if app.app_mode == AppMode::Widget {
+    // 4. Compact telemetry pill ONLY when status bar is hidden (EmbeddedWidget)
+    if !app.host_profile.has_status_bar() {
         draw_widget_stats_pill(app, ui.ctx(), canvas_rect, palette);
     }
 
@@ -685,10 +772,11 @@ fn draw_breadcrumbs(
         };
         segments.push((lbl, acc.clone()));
     }
-    if segments.len() > 6 {
+    let max_segs = if canvas_rect.width() < 520.0 { 3 } else { 6 };
+    if segments.len() > max_segs {
         let len = segments.len();
         let mut trimmed = vec![segments[0].clone()];
-        trimmed.extend_from_slice(&segments[len - 4..]);
+        trimmed.extend_from_slice(&segments[len - (max_segs - 1)..]);
         segments = trimmed;
     }
 
@@ -915,6 +1003,16 @@ fn draw_minimap(
                         }
                     }
 
+                    if let Some(sel_id) = app.selected_node_id {
+                        if let Some(sr) = app.layout.rect_of(sel_id) {
+                            let mr = Rect::from_min_size(
+                                origin + (sr.min - bounds.min) * scale,
+                                (sr.size() * scale).max(Vec2::splat(3.5)),
+                            );
+                            painter.rect_filled(mr, CornerRadius::same(1), palette.accent);
+                        }
+                    }
+
                     if resp.clicked() || resp.dragged() {
                         if let Some(pos) = resp.interact_pointer_pos() {
                             let world_target = bounds.min + (pos - origin) / scale.max(0.0001);
@@ -951,17 +1049,20 @@ fn draw_canvas_dock(
                     .fill(palette.surface)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
                     .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_min_width(330.0);
-                        ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_height(Tokens::H_CONTROL_SM);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
                             let (srect, _) = ui
                                 .allocate_exact_size(Vec2::splat(Tokens::ICON_XS), Sense::hover());
                             icons::draw_icon(ui.painter(), srect, Icon::Search, palette.text_muted);
 
                             let edit_resp = ui.add(
                                 egui::TextEdit::singleline(&mut app.search_query)
-                                    .desired_width(165.0)
+                                    .desired_width(172.0)
                                     .hint_text("Filter nodes...")
                                     .frame(false),
                             );
@@ -1055,9 +1156,12 @@ fn draw_canvas_dock(
             });
     }
 
-    // Preferences popover
+    let compact_dock = canvas_rect.width() < 520.0;
+
+    // Preferences & compact actions popover
     if app.preferences_open {
-        let pref_anchor = Pos2::new(canvas_rect.center().x + 155.0, canvas_rect.max.y - 54.0);
+        let pref_x = (canvas_rect.center().x + 155.0).min(canvas_rect.max.x - 10.0);
+        let pref_anchor = Pos2::new(pref_x, canvas_rect.max.y - 54.0);
         egui::Area::new(egui::Id::new("graph_preferences_popup"))
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(pref_anchor)
@@ -1067,64 +1171,164 @@ fn draw_canvas_dock(
                     .fill(palette.surface)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
                     .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_width(226.0);
+                        let inner_w = 236.0_f32;
+                        ui.set_width(inner_w);
                         ui.label(
                             egui::RichText::new("Canvas Preferences")
                                 .font(medium_font(Tokens::FONT_SM))
                                 .color(palette.text_primary),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.checkbox(&mut app.dark_mode, "Dark Theme (Precision Graphite)");
                         ui.checkbox(&mut app.zoom_on_scroll, "Zoom on Scroll Wheel");
                         ui.checkbox(&mut app.rulers_enabled, "Background Grid");
                         ui.checkbox(&mut app.show_minimap, "Show Minimap");
                         ui.checkbox(&mut app.reduced_motion, "Reduced Motion");
-                        ui.separator();
+                        ui.add_space(4.0);
+                        components::divider_h(ui, palette);
+                        ui.add_space(4.0);
                         ui.checkbox(
                             &mut app.partial_render_enabled,
                             "Auto-Collapse Large Graphs",
                         );
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Threshold:")
-                                    .size(Tokens::FONT_META)
-                                    .color(palette.text_secondary),
-                            );
-                            let current_lbl = if app.auto_collapse_threshold == 0 {
-                                "Off".to_string()
-                            } else {
-                                app.auto_collapse_threshold.to_string()
-                            };
-                            egui::ComboBox::from_id_salt("auto_collapse_limit")
-                                .width(78.0)
-                                .selected_text(current_lbl)
-                                .show_ui(ui, |ui| {
-                                    for val in [500_usize, 1500, 5000, 15000, 0] {
-                                        let lbl = if val == 0 {
+                        ui.add_space(2.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, Tokens::H_CONTROL_SM),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("Threshold:")
+                                        .size(Tokens::FONT_META)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().interact_size.y = Tokens::H_CONTROL_SM;
+                                        let current_lbl = if app.auto_collapse_threshold == 0 {
                                             "Off".to_string()
                                         } else {
-                                            val.to_string()
+                                            app.auto_collapse_threshold.to_string()
                                         };
-                                        if ui
-                                            .selectable_label(
-                                                app.auto_collapse_threshold == val,
-                                                lbl,
-                                            )
-                                            .clicked()
-                                        {
-                                            app.auto_collapse_threshold = val;
-                                        }
+                                        egui::ComboBox::from_id_salt("auto_collapse_limit")
+                                            .width(86.0)
+                                            .selected_text(current_lbl)
+                                            .show_ui(ui, |ui| {
+                                                for val in [500_usize, 1500, 5000, 15000, 0] {
+                                                    let lbl = if val == 0 {
+                                                        "Off".to_string()
+                                                    } else {
+                                                        val.to_string()
+                                                    };
+                                                    if ui
+                                                        .selectable_label(
+                                                            app.auto_collapse_threshold == val,
+                                                            lbl,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        app.auto_collapse_threshold = val;
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
+                            },
+                        );
+                        if compact_dock {
+                            ui.add_space(6.0);
+                            components::divider_h(ui, palette);
+                            ui.add_space(6.0);
+                            let gap = 6.0_f32;
+                            let half_w = ((inner_w - gap) * 0.5).floor();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                if components::secondary_button_sized(
+                                    ui,
+                                    "Focus Root",
+                                    half_w,
+                                    true,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    app.focus_root_node();
+                                    app.preferences_open = false;
+                                }
+                                if components::secondary_button_sized(
+                                    ui, "Rotate", half_w, true, palette,
+                                )
+                                .clicked()
+                                {
+                                    app.rotate_direction();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let has_collapsed = !app.collapsed_paths.is_empty();
+                            if components::secondary_button_full(
+                                ui,
+                                if has_collapsed {
+                                    "Expand All"
+                                } else {
+                                    "Collapse Subtrees"
+                                },
+                                true,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                if has_collapsed {
+                                    app.expand_all();
+                                } else {
+                                    app.collapse_all();
+                                }
+                            }
+                            if app.app_mode == AppMode::Widget {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    if components::secondary_button_sized(
+                                        ui,
+                                        "Tree View",
+                                        half_w,
+                                        true,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        commands::execute(app, commands::AppCommand::TreeView, ctx);
+                                        app.preferences_open = false;
+                                    }
+                                    if components::secondary_button_sized(
+                                        ui, "Export", half_w, true, palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.preferences_open = false;
+                                        commands::execute(
+                                            app,
+                                            commands::AppCommand::ExportImage,
+                                            ctx,
+                                        );
                                     }
                                 });
-                        });
-                        ui.add_space(4.0);
-                        if components::secondary_button(ui, "Replay Welcome Intro", true, palette)
+                            }
+                        }
+                        if app.host_profile.has_source_editor() {
+                            ui.add_space(6.0);
+                            if components::secondary_button_full(
+                                ui,
+                                "Replay Welcome Intro",
+                                true,
+                                palette,
+                            )
                             .clicked()
-                        {
-                            app.preferences_open = false;
-                            app.intro.trigger();
+                            {
+                                app.preferences_open = false;
+                                app.intro.trigger();
+                            }
                         }
                     });
             });
@@ -1142,28 +1346,32 @@ fn draw_canvas_dock(
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_height(28.0);
                         ui.spacing_mut().item_spacing.x = 2.0;
 
-                        if components::icon_button(
-                            ui,
-                            Icon::FocusRoot,
-                            Tokens::ICON_SM,
-                            false,
-                            true,
-                            palette,
-                            app.reduced_motion,
-                            "Focus root node (Shift+1)",
-                        )
-                        .clicked()
+                        if !compact_dock
+                            && components::icon_button_sized(
+                                ui,
+                                Icon::FocusRoot,
+                                Tokens::ICON_SM,
+                                28.0,
+                                false,
+                                true,
+                                palette,
+                                app.reduced_motion,
+                                "Focus root node (Shift+1)",
+                            )
+                            .clicked()
                         {
                             app.focus_root_node();
                         }
 
-                        if components::icon_button(
+                        if components::icon_button_sized(
                             ui,
                             Icon::FitView,
                             Tokens::ICON_SM,
+                            28.0,
                             false,
                             true,
                             palette,
@@ -1175,15 +1383,16 @@ fn draw_canvas_dock(
                             app.fit_view(true);
                         }
 
-                        if components::icon_button(
+                        if components::icon_button_sized(
                             ui,
                             Icon::Minus,
                             Tokens::ICON_XS,
+                            28.0,
                             false,
                             true,
                             palette,
                             app.reduced_motion,
-                            "Zoom out (Ctrl+-)",
+                            "Zoom out",
                         )
                         .clicked()
                         {
@@ -1193,7 +1402,7 @@ fn draw_canvas_dock(
                         // Clickable zoom readout button (resets to 100%)
                         let zoom_lbl = format!("{}%", (app.zoom * 100.0).round() as i32);
                         let (z_rect, z_resp) =
-                            ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(44.0, 28.0), Sense::click());
                         if z_resp.hovered() {
                             ui.painter().rect_filled(
                                 z_rect,
@@ -1217,15 +1426,16 @@ fn draw_canvas_dock(
                             app.camera_animating = true;
                         }
 
-                        if components::icon_button(
+                        if components::icon_button_sized(
                             ui,
                             Icon::Plus,
                             Tokens::ICON_XS,
+                            28.0,
                             false,
                             true,
                             palette,
                             app.reduced_motion,
-                            "Zoom in (Ctrl++)",
+                            "Zoom in",
                         )
                         .clicked()
                         {
@@ -1234,15 +1444,16 @@ fn draw_canvas_dock(
 
                         components::divider_v(ui, palette, 18.0);
 
-                        if components::icon_button(
+                        if components::icon_button_sized(
                             ui,
                             Icon::Search,
                             Tokens::ICON_SM,
+                            28.0,
                             app.search_open,
                             true,
                             palette,
                             app.reduced_motion,
-                            "Search nodes (Ctrl+F)",
+                            "Search nodes",
                         )
                         .clicked()
                         {
@@ -1255,122 +1466,154 @@ fn draw_canvas_dock(
                             }
                         }
 
-                        if components::icon_button(
-                            ui,
-                            Icon::RotateLayout,
-                            Tokens::ICON_SM,
-                            false,
-                            true,
-                            palette,
-                            app.reduced_motion,
-                            "Rotate layout direction (Ctrl+Shift+D)",
-                        )
-                        .clicked()
+                        if !compact_dock
+                            && components::icon_button_sized(
+                                ui,
+                                Icon::RotateLayout,
+                                Tokens::ICON_SM,
+                                28.0,
+                                false,
+                                true,
+                                palette,
+                                app.reduced_motion,
+                                "Rotate layout direction",
+                            )
+                            .clicked()
                         {
                             app.rotate_direction();
                         }
 
-                        let has_collapsed = !app.collapsed_paths.is_empty();
-                        let collapse_tip = if has_collapsed {
-                            format!("Expand all ({} collapsed)", app.collapsed_paths.len())
-                        } else {
-                            "Collapse top-level containers".to_string()
-                        };
-                        if components::icon_button(
-                            ui,
-                            if has_collapsed {
-                                Icon::ExpandAll
+                        if !compact_dock {
+                            let has_collapsed = !app.collapsed_paths.is_empty();
+                            let collapse_tip = if has_collapsed {
+                                format!("Expand all ({} collapsed)", app.collapsed_paths.len())
                             } else {
-                                Icon::CollapseAll
-                            },
-                            Tokens::ICON_SM,
-                            has_collapsed,
-                            true,
-                            palette,
-                            app.reduced_motion,
-                            &collapse_tip,
-                        )
-                        .clicked()
-                        {
-                            if has_collapsed {
-                                app.expand_all();
-                            } else {
-                                app.collapse_all();
+                                "Collapse top-level containers".to_string()
+                            };
+                            if components::icon_button_sized(
+                                ui,
+                                if has_collapsed {
+                                    Icon::ExpandAll
+                                } else {
+                                    Icon::CollapseAll
+                                },
+                                Tokens::ICON_SM,
+                                28.0,
+                                has_collapsed,
+                                true,
+                                palette,
+                                app.reduced_motion,
+                                &collapse_tip,
+                            )
+                            .clicked()
+                            {
+                                if has_collapsed {
+                                    app.expand_all();
+                                } else {
+                                    app.collapse_all();
+                                }
                             }
                         }
 
                         // Widget / Extension-only essential actions since top bar is hidden
                         if app.app_mode == AppMode::Widget {
-                            components::divider_v(ui, palette, 18.0);
-                            if components::icon_button(
-                                ui,
-                                Icon::TreeView,
-                                Tokens::ICON_SM,
-                                app.view_mode == ViewMode::Tree,
-                                true,
-                                palette,
-                                app.reduced_motion,
-                                "Switch to Tree View",
-                            )
-                            .clicked()
-                            {
-                                app.view_mode = ViewMode::Tree;
+                            if !compact_dock {
+                                components::divider_v(ui, palette, 18.0);
+                                if components::icon_button_sized(
+                                    ui,
+                                    Icon::TreeView,
+                                    Tokens::ICON_SM,
+                                    28.0,
+                                    app.view_mode == ViewMode::Tree,
+                                    true,
+                                    palette,
+                                    app.reduced_motion,
+                                    "Switch to Tree View",
+                                )
+                                .clicked()
+                                {
+                                    commands::execute(app, commands::AppCommand::TreeView, ctx);
+                                }
+                                if components::icon_button_sized(
+                                    ui,
+                                    Icon::DownloadImage,
+                                    Tokens::ICON_SM,
+                                    28.0,
+                                    app.active_modal == Some(ActiveModal::Export),
+                                    true,
+                                    palette,
+                                    app.reduced_motion,
+                                    "Export Image",
+                                )
+                                .clicked()
+                                {
+                                    commands::execute(app, commands::AppCommand::ExportImage, ctx);
+                                }
+                                if components::icon_button_sized(
+                                    ui,
+                                    if app.dark_mode { Icon::Sun } else { Icon::Moon },
+                                    Tokens::ICON_SM,
+                                    28.0,
+                                    false,
+                                    true,
+                                    palette,
+                                    app.reduced_motion,
+                                    "Toggle Dark / Light Theme",
+                                )
+                                .clicked()
+                                {
+                                    app.dark_mode = !app.dark_mode;
+                                }
                             }
-                            if components::icon_button(
-                                ui,
-                                Icon::DownloadImage,
-                                Tokens::ICON_SM,
-                                app.active_modal == Some(ActiveModal::Export),
-                                true,
-                                palette,
-                                app.reduced_motion,
-                                "Export Image (Ctrl+S)",
-                            )
-                            .clicked()
-                            {
-                                app.active_modal = Some(ActiveModal::Export);
-                            }
-                            if components::icon_button(
-                                ui,
-                                if app.dark_mode { Icon::Sun } else { Icon::Moon },
-                                Tokens::ICON_SM,
-                                false,
-                                true,
-                                palette,
-                                app.reduced_motion,
-                                "Toggle Dark / Light Theme",
-                            )
-                            .clicked()
-                            {
-                                app.dark_mode = !app.dark_mode;
-                            }
-                            if components::icon_button(
+                            if components::icon_button_sized(
                                 ui,
                                 Icon::PanelRight,
                                 Tokens::ICON_SM,
+                                28.0,
                                 app.inspector_open,
                                 true,
                                 palette,
                                 app.reduced_motion,
-                                "Toggle Node Inspector (Ctrl+I)",
+                                "Toggle Node Inspector",
                             )
                             .clicked()
                             {
                                 app.inspector_open = !app.inspector_open;
                             }
+                            if app.host_profile.shows_open_in_editor()
+                                && components::icon_button_sized(
+                                    ui,
+                                    Icon::ExternalLink,
+                                    Tokens::ICON_SM,
+                                    28.0,
+                                    false,
+                                    true,
+                                    palette,
+                                    app.reduced_motion,
+                                    "Open in Full Editor",
+                                )
+                                .clicked()
+                            {
+                                platform::notify_host_open_editor();
+                            }
                         }
 
                         components::divider_v(ui, palette, 18.0);
 
-                        if components::icon_button(
+                        if components::icon_button_sized(
                             ui,
                             Icon::Sliders,
                             Tokens::ICON_SM,
+                            28.0,
                             app.preferences_open,
                             true,
                             palette,
                             app.reduced_motion,
-                            "Preferences",
+                            if compact_dock {
+                                "Preferences & More Actions"
+                            } else {
+                                "Preferences"
+                            },
                         )
                         .clicked()
                         {

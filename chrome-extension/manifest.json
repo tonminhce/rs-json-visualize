@@ -2,18 +2,27 @@
   "manifest_version": 3,
   "name": "RS JSON Visualize",
   "version": "0.1.0",
-  "description": "High-performance Rust & WebAssembly visualizer for JSON, YAML, XML, and CSV pages.",
+  "description": "High-performance Rust & WebAssembly visualizer for JSON, JSONC, YAML, XML, and CSV pages.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
   "action": {
-    "default_title": "Open RS JSON Visualize Editor",
+    "default_popup": "popup.html",
+    "default_title": "RS JSON Visualize",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "background": {
     "service_worker": "background.js"
@@ -26,16 +35,33 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content-script.js"],
-      "css": ["content-script.css"],
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file://*/*"
+      ],
+      "js": [
+        "shared/tokens-shadow.js",
+        "shared/settings.js",
+        "content-script.js"
+      ],
       "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["viewer.html", "viewer.js", "wasm/*", "icons/*"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "viewer.html",
+        "viewer.js",
+        "shared/*",
+        "wasm/*",
+        "icons/*"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file://*/*"
+      ]
     }
   ]
 }

@@ -648,7 +648,7 @@ mod tests {
     fn perf_benchmark_scales_100_to_15000() {
         use crate::graph::collect_auto_collapse_paths;
 
-        for item_count in [33_usize, 333, 1666, 5000] {
+        for item_count in [33_usize, 333, 1666, 3333, 5000] {
             let items: Vec<Value> = (0..item_count)
                 .map(|i| {
                     serde_json::json!({
@@ -677,15 +677,55 @@ mod tests {
             let layout_auto = compute_layout(&graph, &auto_collapsed, LayoutDirection::Right);
             assert!(layout_auto.visible_nodes.len() <= graph.nodes.len());
 
+            let mut cull_ms = 0.0;
+            let mut culled_vis_avg = 0.0;
+            if item_count >= 5000 {
+                let mut seen_nodes = vec![0u32; graph.nodes.len() + 2];
+                let mut seen_edges = vec![0u32; layout_unlim.edges.len() + 2];
+                let mut nodes_buf = Vec::with_capacity(256);
+                let mut edges_buf = Vec::with_capacity(256);
+                let view = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1440.0, 900.0));
+                let iters = 1000_u32;
+                let tc = Instant::now();
+                let mut vis_sum = 0_usize;
+                for step in 1..=iters {
+                    let shifted = view.translate(Vec2::new(0.0, (step % 40) as f32 * 48.0));
+                    layout_unlim.spatial.query_nodes(
+                        shifted,
+                        &mut seen_nodes,
+                        step,
+                        &mut nodes_buf,
+                    );
+                    layout_unlim.spatial.query_edges(
+                        shifted,
+                        &mut seen_edges,
+                        step,
+                        &mut edges_buf,
+                    );
+                    vis_sum += nodes_buf.len();
+                }
+                cull_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                culled_vis_avg = vis_sum as f64 / iters as f64;
+            }
+
             println!(
-                "BENCH nodes={} parse_ms={:.3} unlimited_layout_ms={:.3} (vis={}) auto_collapse_layout_ms={:.3} (vis={})",
+                "BENCH nodes={} parse_ms={:.3} unlimited_layout_ms={:.3} (vis={}) auto_collapse_layout_ms={:.3} (vis={}) cull_1000f_ms={:.3} avg_vis={:.1}",
                 graph.nodes.len(),
                 parse_ms,
                 layout_unlim.layout_ms,
                 layout_unlim.visible_nodes.len(),
                 layout_auto.layout_ms,
-                layout_auto.visible_nodes.len()
+                layout_auto.visible_nodes.len(),
+                cull_ms,
+                culled_vis_avg
             );
         }
+    }
+
+    #[test]
+    fn handles_malformed_json_errors_cleanly() {
+        let broken = "{ \"service\": \"rs-json\", \"items\": [1, 2";
+        let res = crate::formats::content_to_value(broken, crate::formats::FileFormat::Json);
+        assert!(res.is_err());
     }
 }

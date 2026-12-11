@@ -52,10 +52,15 @@ window.__RS_JSON_COPY_PNG__ = async function copyPngOrSave(filename, bytes) {
 };
 
 window.__RS_JSON_ON_READY__ = () => {
-  hideLoader();
+  const status = document.getElementById("rs_json_status");
+  if (status) status.textContent = "Rendering initial graph...";
   if (vscode) {
     vscode.postMessage({ type: "rs-json-visualize:ready" });
   }
+};
+
+window.__RS_JSON_ON_DOCUMENT_READY__ = () => {
+  hideLoader();
 };
 
 async function main() {
@@ -70,8 +75,7 @@ async function main() {
   try {
     const mod = await import(wasmJsUri);
     await mod.default({ module_or_path: wasmBinUri });
-    await mod.start_web_app("rs_json_canvas", "widget");
-    hideLoader();
+    await mod.start_web_app("rs_json_canvas", "vscode_preview");
   } catch (err) {
     console.error("RS JSON Visualize VS Code webview error:", err);
     showError(err);

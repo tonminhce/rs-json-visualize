@@ -12,13 +12,13 @@ use eframe::egui::{
 
 pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
     let available = ctx.screen_rect().width();
-    let max_side = (available * 0.55).max(260.0);
-    let default_w = available.clamp(280.0, 420.0).min(max_side);
+    let max_side = (available * 0.52).max(200.0);
+    let default_w = (available * 0.34).clamp(210.0, 400.0).min(max_side);
 
     egui::SidePanel::left("code_editor_panel")
         .resizable(true)
         .default_width(default_w)
-        .width_range(240.0..=max_side)
+        .width_range(190.0..=max_side)
         .frame(egui::Frame::NONE.fill(palette.surface))
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect();
@@ -96,15 +96,26 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
             if let Some(err) = &app.parse_error {
                 egui::Frame::NONE
                     .fill(palette.error_subtle)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            icons::draw_icon(ui.painter(), ir, Icon::ErrorCircle, palette.error);
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .font(FontId::proportional(Tokens::FONT_META))
-                                    .color(palette.error),
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::new(13.0, 15.0), Sense::hover());
+                            icons::draw_icon(
+                                ui.painter(),
+                                Rect::from_center_size(ir.center(), Vec2::splat(13.0)),
+                                Icon::ErrorCircle,
+                                palette.error,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err)
+                                        .font(FontId::proportional(Tokens::FONT_META))
+                                        .color(palette.error),
+                                )
+                                .wrap(),
                             );
                         });
                     });
@@ -114,14 +125,16 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
             // Virtualized line-number gutter + cached syntax-highlighted TextEdit
             let line_count = app.cached_line_count.max(1);
             let digits = line_count.to_string().len().max(2);
-            let gutter_width = (digits as f32) * 8.2 + 18.0;
+            let code_font_sz = app.code_font_size.clamp(11.0, 18.0);
+            let gutter_width = (digits as f32) * (code_font_sz * 0.63) + 18.0;
             let format = app.format;
             let dark_mode = app.dark_mode;
             let palette_clone = palette.clone();
-            let mono_font = FontId::monospace(Tokens::FONT_BODY);
+            let mono_font = FontId::monospace(code_font_sz);
             let row_h = ui.fonts(|f| f.row_height(&mono_font)).max(16.0);
             let active_line = app.editor_cursor_line;
             let mut galley_cache = app.editor_galley_cache.take();
+            let font_size_bits = code_font_sz.to_bits();
 
             egui::ScrollArea::both()
                 .id_salt("editor_scroll")
@@ -182,17 +195,25 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                             if let Some(ref cached) = galley_cache {
                                 if cached.format == format
                                     && cached.dark_mode == dark_mode
+                                    && cached.font_size_bits == font_size_bits
                                     && cached.wrap_width_bits == wrap_bits
                                     && cached.galley.text() == text
                                 {
                                     return std::sync::Arc::clone(&cached.galley);
                                 }
                             }
-                            let job = build_syntax_job(text, format, &palette_clone, f32::INFINITY);
+                            let job = build_syntax_job_sized(
+                                text,
+                                format,
+                                &palette_clone,
+                                f32::INFINITY,
+                                code_font_sz,
+                            );
                             let galley = ui.fonts(|f| f.layout_job(job));
                             galley_cache = Some(EditorGalleyCache {
                                 format,
                                 dark_mode,
+                                font_size_bits,
                                 wrap_width_bits: wrap_bits,
                                 galley: std::sync::Arc::clone(&galley),
                             });
@@ -301,7 +322,17 @@ pub fn build_syntax_job(
     palette: &ThemePalette,
     wrap_width: f32,
 ) -> LayoutJob {
-    let font = FontId::monospace(Tokens::FONT_BODY);
+    build_syntax_job_sized(text, format, palette, wrap_width, Tokens::FONT_BODY)
+}
+
+pub fn build_syntax_job_sized(
+    text: &str,
+    format: FileFormat,
+    palette: &ThemePalette,
+    wrap_width: f32,
+    font_size: f32,
+) -> LayoutJob {
+    let font = FontId::monospace(font_size);
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
 

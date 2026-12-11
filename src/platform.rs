@@ -1,9 +1,10 @@
+use crate::app::ViewMode;
 use crate::formats::FileFormat;
 use crate::graph::LayoutDirection;
 use eframe::egui;
 use std::sync::mpsc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct HostDocumentUpdate {
     pub text: Option<String>,
     pub format: Option<FileFormat>,
@@ -11,6 +12,40 @@ pub struct HostDocumentUpdate {
     pub direction: Option<LayoutDirection>,
     pub auto_collapse_threshold: Option<usize>,
     pub fit_view: bool,
+    pub revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HostPreferencesUpdate {
+    pub dark_mode: Option<bool>,
+    pub direction: Option<LayoutDirection>,
+    pub auto_collapse_threshold: Option<usize>,
+    pub show_minimap: Option<bool>,
+    pub zoom_on_scroll: Option<bool>,
+    pub reduced_motion: Option<bool>,
+    pub ui_font_size: Option<f32>,
+    pub code_font_size: Option<f32>,
+    pub large_doc_auto_collapse: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub enum HostInboundMessage {
+    Load(HostDocumentUpdate),
+    Preferences(HostPreferencesUpdate),
+    ViewMode(ViewMode),
+    Visibility(bool),
+    Action(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentReadyReport {
+    pub revision: u64,
+    pub valid: bool,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub visible_nodes: usize,
+    pub layout_ms: f32,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +69,47 @@ pub fn toggle_fullscreen(ctx: &egui::Context, fullscreen: bool) {
 pub fn notify_host_escape() {
     #[cfg(target_arch = "wasm32")]
     {
-        wasm_impl::post_escape_to_parent();
+        wasm_impl::post_simple_event("rs-json-visualize:escape");
+    }
+}
+
+pub fn notify_host_open_editor() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_impl::post_simple_event("rs-json-visualize:openEditor");
+    }
+}
+
+pub fn notify_host_view_mode(mode: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_impl::post_view_mode(mode);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = mode;
+    }
+}
+
+pub fn notify_host_document_ready(report: &DocumentReadyReport) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_impl::post_document_ready(report);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = report;
+    }
+}
+
+pub fn notify_host_error(code: &str, message: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_impl::post_host_error(code, message);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (code, message);
     }
 }
 
@@ -162,7 +237,7 @@ fn infer_format_from_url(url: &str) -> Option<FileFormat> {
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
-    use super::{infer_format_from_url, ImportedLocalFile};
+    use super::{infer_format_from_url, DocumentReadyReport, ImportedLocalFile};
     use crate::formats::FileFormat;
     use eframe::egui;
     use js_sys::{Array, Function, Object, Reflect, Uint8Array};
@@ -184,23 +259,150 @@ mod wasm_impl {
             .unwrap_or_else(|| format!("{err:?}"))
     }
 
-    pub fn post_escape_to_parent() {
+    fn post_to_host_parent(msg: &Object) {
         let Some(window) = web_sys::window() else {
             return;
         };
+        if let Ok(hook) = Reflect::get(&window, &JsValue::from_str("__RS_JSON_POST_PARENT__")) {
+            if let Some(func) = hook.dyn_ref::<Function>() {
+                let _ = func.call1(&window, msg);
+                return;
+            }
+        }
         let Ok(Some(parent)) = window.parent() else {
             return;
         };
         if JsValue::from(&parent) == JsValue::from(&window) {
             return;
         }
+        let target_origin = resolve_parent_origin(&window).unwrap_or_else(|| "*".to_string());
+        let _ = parent.post_message(msg, &target_origin);
+    }
+
+    fn resolve_parent_origin(window: &web_sys::Window) -> Option<String> {
+        let doc = window.document()?;
+        let ref_val = Reflect::get(doc.as_ref(), &JsValue::from_str("referrer")).ok()?;
+        let referrer = ref_val.as_string()?;
+        if referrer.is_empty() {
+            return None;
+        }
+        let parsed = Url::new(&referrer).ok()?;
+        let origin = parsed.origin();
+        if origin.is_empty() || origin == "null" {
+            None
+        } else {
+            Some(origin)
+        }
+    }
+
+    pub fn post_simple_event(event_type: &str) {
         let msg = Object::new();
         let _ = Reflect::set(
             &msg,
-            &JsValue::from_str("type"),
-            &JsValue::from_str("rs-json-visualize:escape"),
+            &JsValue::from_str("protocolVersion"),
+            &JsValue::from_f64(2.0),
         );
-        let _ = parent.post_message(&msg, "*");
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("type"),
+            &JsValue::from_str(event_type),
+        );
+        post_to_host_parent(&msg);
+    }
+
+    pub fn post_view_mode(mode: &str) {
+        let msg = Object::new();
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("protocolVersion"),
+            &JsValue::from_f64(2.0),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("rs-json-visualize:viewModeChanged"),
+        );
+        let _ = Reflect::set(&msg, &JsValue::from_str("mode"), &JsValue::from_str(mode));
+        post_to_host_parent(&msg);
+    }
+
+    pub fn post_document_ready(report: &DocumentReadyReport) {
+        let msg = Object::new();
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("protocolVersion"),
+            &JsValue::from_f64(2.0),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("rs-json-visualize:documentReady"),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("revision"),
+            &JsValue::from_f64(report.revision as f64),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("valid"),
+            &JsValue::from_bool(report.valid),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("nodeCount"),
+            &JsValue::from_f64(report.node_count as f64),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("edgeCount"),
+            &JsValue::from_f64(report.edge_count as f64),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("visibleNodes"),
+            &JsValue::from_f64(report.visible_nodes as f64),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("layoutMs"),
+            &JsValue::from_f64(report.layout_ms as f64),
+        );
+        if let Some(err) = &report.error {
+            let _ = Reflect::set(&msg, &JsValue::from_str("error"), &JsValue::from_str(err));
+        }
+
+        if let Some(window) = web_sys::window() {
+            if let Ok(hook) =
+                Reflect::get(&window, &JsValue::from_str("__RS_JSON_ON_DOCUMENT_READY__"))
+            {
+                if let Some(func) = hook.dyn_ref::<Function>() {
+                    let _ = func.call1(&window, &msg);
+                }
+            }
+        }
+        post_to_host_parent(&msg);
+    }
+
+    pub fn post_host_error(code: &str, message: &str) {
+        let msg = Object::new();
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("protocolVersion"),
+            &JsValue::from_f64(2.0),
+        );
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("rs-json-visualize:viewerError"),
+        );
+        let _ = Reflect::set(&msg, &JsValue::from_str("code"), &JsValue::from_str(code));
+        let _ = Reflect::set(
+            &msg,
+            &JsValue::from_str("message"),
+            &JsValue::from_str(message),
+        );
+        post_to_host_parent(&msg);
     }
 
     pub fn set_browser_fullscreen(fullscreen: bool) -> Result<(), String> {

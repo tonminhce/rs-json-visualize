@@ -1,63 +1,17 @@
+#[path = "theme_tokens.rs"]
+mod theme_tokens;
+
 use eframe::egui::{
     self, epaint::Shadow, style::ScrollStyle, Color32, CornerRadius, FontData, FontFamily, FontId,
     Stroke, TextStyle,
 };
 use std::sync::Arc;
 
+pub use theme_tokens::Tokens;
+
 pub const GEIST_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
 pub const GEIST_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
 pub const MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMono-Regular.ttf");
-
-pub struct Tokens;
-
-impl Tokens {
-    // Spacing scale (logical points)
-    pub const SPACE_XS: f32 = 4.0;
-    pub const SPACE_SM: f32 = 8.0;
-    pub const SPACE_MD: f32 = 12.0;
-    pub const SPACE_LG: f32 = 16.0;
-    pub const SPACE_XL: f32 = 20.0;
-    pub const SPACE_XXL: f32 = 24.0;
-    pub const SPACE_XXXL: f32 = 32.0;
-
-    // Corner radii
-    pub const RADIUS_SM: u8 = 4;
-    pub const RADIUS_MD: u8 = 6;
-    pub const RADIUS_NODE: u8 = 6;
-    pub const RADIUS_DIALOG: u8 = 10;
-
-    // Component heights
-    pub const H_TOOLBAR: f32 = 42.0;
-    pub const H_STATUSBAR: f32 = 26.0;
-    pub const H_PANEL_HEADER: f32 = 34.0;
-    pub const H_CONTROL_SM: f32 = 26.0;
-    pub const H_CONTROL: f32 = 30.0;
-
-    // Icon sizing
-    pub const ICON_XS: f32 = 14.0;
-    pub const ICON_SM: f32 = 16.0;
-    pub const ICON_MD: f32 = 18.0;
-    pub const ICON_LG: f32 = 20.0;
-
-    // Typography hierarchy
-    pub const FONT_META: f32 = 11.0;
-    pub const FONT_SM: f32 = 12.0;
-    pub const FONT_BODY: f32 = 13.0;
-    pub const FONT_TITLE: f32 = 14.0;
-    pub const FONT_DIALOG: f32 = 15.0;
-    pub const FONT_WELCOME: f32 = 28.0;
-
-    // Motion durations (seconds)
-    pub const DUR_HOVER: f32 = 0.10;
-    pub const DUR_PRESS: f32 = 0.08;
-    pub const DUR_SELECT: f32 = 0.14;
-    pub const DUR_TOOLTIP: f32 = 0.12;
-    pub const DUR_MODAL: f32 = 0.16;
-    pub const DUR_INSPECTOR: f32 = 0.20;
-    pub const DUR_PALETTE: f32 = 0.18;
-    pub const DUR_COPY: f32 = 0.16;
-    pub const DUR_INTRO: f32 = 1.35;
-}
 
 #[inline]
 pub fn medium_font(size: f32) -> FontId {
@@ -167,116 +121,14 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Precision Graphite — dark semantic workspace theme.
+    /// Precision Graphite — dark semantic workspace theme (sourced from `tokens/design-tokens.json`).
     pub fn dark() -> Self {
-        Self {
-            dark: true,
-            canvas: Color32::from_rgb(0x11, 0x12, 0x14),
-            surface: Color32::from_rgb(0x19, 0x1A, 0x1D),
-            surface_elevated: Color32::from_rgb(0x25, 0x28, 0x2D),
-            surface_hover: Color32::from_rgb(0x29, 0x2C, 0x31),
-            surface_active: Color32::from_rgb(0x28, 0x2D, 0x3A),
-
-            border_subtle: Color32::from_rgb(0x2B, 0x2D, 0x32),
-            border_default: Color32::from_rgb(0x34, 0x37, 0x3D),
-            border_strong: Color32::from_rgb(0x41, 0x45, 0x4E),
-
-            text_primary: Color32::from_rgb(0xE7, 0xE9, 0xED),
-            text_secondary: Color32::from_rgb(0xB8, 0xBC, 0xC5),
-            text_muted: Color32::from_rgb(0x90, 0x94, 0x9F),
-
-            accent: Color32::from_rgb(0xAA, 0xBA, 0xF1),
-            accent_subtle: Color32::from_rgba_unmultiplied(0xAA, 0xBA, 0xF1, 34),
-            accent_border: Color32::from_rgba_unmultiplied(0xAA, 0xBA, 0xF1, 140),
-            accent_fg: Color32::from_rgb(0x11, 0x12, 0x14),
-            success: Color32::from_rgb(0x86, 0xB9, 0x9A),
-            success_subtle: Color32::from_rgba_unmultiplied(0x86, 0xB9, 0x9A, 28),
-            warning: Color32::from_rgb(0xD3, 0xB2, 0x85),
-            error: Color32::from_rgb(0xDF, 0x85, 0x85),
-            error_subtle: Color32::from_rgba_unmultiplied(0xDF, 0x85, 0x85, 28),
-
-            syn_key: Color32::from_rgb(0xB4, 0xC2, 0xEE),
-            syn_string: Color32::from_rgb(0xA8, 0xC6, 0xA4),
-            syn_number: Color32::from_rgb(0xD3, 0xB2, 0x85),
-            syn_bool: Color32::from_rgb(0xC2, 0xA5, 0xD7),
-            syn_null: Color32::from_rgb(0x85, 0x8B, 0x96),
-            syn_punct: Color32::from_rgb(0x6E, 0x73, 0x80),
-            syn_comment: Color32::from_rgb(0x73, 0x85, 0x7A),
-
-            grid_minor: Color32::from_rgb(0x15, 0x16, 0x19),
-            grid_major: Color32::from_rgb(0x1A, 0x1C, 0x20),
-            node_bg: Color32::from_rgb(0x19, 0x1A, 0x1D),
-            node_header_bg: Color32::from_rgb(0x20, 0x22, 0x26),
-            node_border: Color32::from_rgb(0x34, 0x37, 0x3D),
-            node_border_hover: Color32::from_rgb(0x41, 0x45, 0x4E),
-            node_border_selected: Color32::from_rgb(0xAA, 0xBA, 0xF1),
-            node_divider: Color32::from_rgb(0x26, 0x28, 0x2D),
-            edge_default: Color32::from_rgb(0x39, 0x3D, 0x46),
-            edge_emphasis: Color32::from_rgb(0x86, 0x96, 0xC7),
-            edge_hover: Color32::from_rgb(0xAA, 0xBA, 0xF1),
-            backdrop: Color32::from_rgba_unmultiplied(8, 9, 11, 150),
-
-            search_match_bg: Color32::from_rgba_unmultiplied(0xD3, 0xB2, 0x85, 34),
-            search_match_bar: Color32::from_rgb(0xD3, 0xB2, 0x85),
-            search_active_bg: Color32::from_rgba_unmultiplied(0xAA, 0xBA, 0xF1, 48),
-            search_active_bar: Color32::from_rgb(0xAA, 0xBA, 0xF1),
-        }
+        theme_tokens::palette_dark()
     }
 
-    /// Precision Alabaster — independently tuned light workspace theme.
+    /// Precision Alabaster — independently tuned light workspace theme (sourced from `tokens/design-tokens.json`).
     pub fn light() -> Self {
-        Self {
-            dark: false,
-            canvas: Color32::from_rgb(0xF5, 0xF6, 0xF8),
-            surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            surface_elevated: Color32::from_rgb(0xF8, 0xF9, 0xFB),
-            surface_hover: Color32::from_rgb(0xEE, 0xF0, 0xF4),
-            surface_active: Color32::from_rgb(0xE5, 0xEA, 0xF7),
-
-            border_subtle: Color32::from_rgb(0xE6, 0xE8, 0xEC),
-            border_default: Color32::from_rgb(0xD5, 0xD9, 0xE1),
-            border_strong: Color32::from_rgb(0xB8, 0xBF, 0xC9),
-
-            text_primary: Color32::from_rgb(0x14, 0x17, 0x1F),
-            text_secondary: Color32::from_rgb(0x4B, 0x52, 0x62),
-            text_muted: Color32::from_rgb(0x73, 0x7B, 0x8C),
-
-            accent: Color32::from_rgb(0x43, 0x5C, 0xC8),
-            accent_subtle: Color32::from_rgba_unmultiplied(0x43, 0x5C, 0xC8, 28),
-            accent_border: Color32::from_rgba_unmultiplied(0x43, 0x5C, 0xC8, 130),
-            accent_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            success: Color32::from_rgb(0x2C, 0x7A, 0x52),
-            success_subtle: Color32::from_rgba_unmultiplied(0x2C, 0x7A, 0x52, 22),
-            warning: Color32::from_rgb(0x9A, 0x6B, 0x26),
-            error: Color32::from_rgb(0xB9, 0x3F, 0x44),
-            error_subtle: Color32::from_rgba_unmultiplied(0xB9, 0x3F, 0x44, 22),
-
-            syn_key: Color32::from_rgb(0x35, 0x4C, 0x9E),
-            syn_string: Color32::from_rgb(0x2B, 0x6E, 0x49),
-            syn_number: Color32::from_rgb(0x94, 0x5B, 0x1A),
-            syn_bool: Color32::from_rgb(0x74, 0x47, 0x9C),
-            syn_null: Color32::from_rgb(0x7C, 0x84, 0x94),
-            syn_punct: Color32::from_rgb(0x88, 0x90, 0xA0),
-            syn_comment: Color32::from_rgb(0x6B, 0x7A, 0x72),
-
-            grid_minor: Color32::from_rgb(0xEE, 0xF0, 0xF3),
-            grid_major: Color32::from_rgb(0xE6, 0xE8, 0xEC),
-            node_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            node_header_bg: Color32::from_rgb(0xF8, 0xF9, 0xFB),
-            node_border: Color32::from_rgb(0xD5, 0xD9, 0xE1),
-            node_border_hover: Color32::from_rgb(0x9D, 0xA5, 0xB4),
-            node_border_selected: Color32::from_rgb(0x43, 0x5C, 0xC8),
-            node_divider: Color32::from_rgb(0xEC, 0xEE, 0xF2),
-            edge_default: Color32::from_rgb(0xC8, 0xCD, 0xD6),
-            edge_emphasis: Color32::from_rgb(0x6B, 0x80, 0xD4),
-            edge_hover: Color32::from_rgb(0x43, 0x5C, 0xC8),
-            backdrop: Color32::from_rgba_unmultiplied(15, 23, 42, 96),
-
-            search_match_bg: Color32::from_rgba_unmultiplied(0x9A, 0x6B, 0x26, 26),
-            search_match_bar: Color32::from_rgb(0x9A, 0x6B, 0x26),
-            search_active_bg: Color32::from_rgba_unmultiplied(0x43, 0x5C, 0xC8, 34),
-            search_active_bar: Color32::from_rgb(0x43, 0x5C, 0xC8),
-        }
+        theme_tokens::palette_light()
     }
 
     pub fn from_dark(dark: bool) -> Self {
@@ -288,7 +140,13 @@ impl ThemePalette {
     }
 }
 
-pub fn apply_egui_visuals(ctx: &egui::Context, dark: bool, palette: &ThemePalette) {
+pub fn apply_egui_visuals(
+    ctx: &egui::Context,
+    dark: bool,
+    palette: &ThemePalette,
+    ui_font_size: f32,
+    code_font_size: f32,
+) {
     let mut style = (*ctx.style()).clone();
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -296,26 +154,39 @@ pub fn apply_egui_visuals(ctx: &egui::Context, dark: bool, palette: &ThemePalett
         egui::Visuals::light()
     };
 
-    // Precision Graphite text scale
+    let ui_sz = ui_font_size.clamp(11.0, 16.0);
+    let code_sz = code_font_size.clamp(11.0, 18.0);
+    let scale = ui_sz / Tokens::FONT_BODY;
+
+    // Precision Graphite text scale (respecting configurable base UI & code sizes)
     style.text_styles.insert(
         TextStyle::Small,
-        FontId::new(Tokens::FONT_META, FontFamily::Proportional),
+        FontId::new(
+            (Tokens::FONT_META * scale).round().clamp(10.0, 14.0),
+            FontFamily::Proportional,
+        ),
     );
     style.text_styles.insert(
         TextStyle::Body,
-        FontId::new(Tokens::FONT_BODY, FontFamily::Proportional),
+        FontId::new(ui_sz, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(Tokens::FONT_SM, FontFamily::Proportional),
+        FontId::new(
+            (Tokens::FONT_SM * scale).round().clamp(11.0, 15.0),
+            FontFamily::Proportional,
+        ),
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(Tokens::FONT_BODY, FontFamily::Monospace),
+        FontId::new(code_sz, FontFamily::Monospace),
     );
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(Tokens::FONT_DIALOG, FontFamily::Name(Arc::from("medium"))),
+        FontId::new(
+            (Tokens::FONT_DIALOG * scale).round().clamp(13.0, 19.0),
+            FontFamily::Name(Arc::from("medium")),
+        ),
     );
 
     visuals.window_corner_radius = CornerRadius::same(Tokens::RADIUS_DIALOG);
@@ -394,4 +265,67 @@ pub fn apply_egui_visuals(ctx: &egui::Context, dark: bool, palette: &ThemePalett
 
     style.visuals = visuals;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srgb_channel(v: u8) -> f64 {
+        let c = v as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: Color32) -> f64 {
+        0.2126 * srgb_channel(c.r()) + 0.7152 * srgb_channel(c.g()) + 0.0722 * srgb_channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let l1 = luminance(a);
+        let l2 = luminance(b);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn dark_and_light_palettes_meet_wcag_contrast_targets() {
+        for palette in [ThemePalette::dark(), ThemePalette::light()] {
+            assert!(
+                contrast_ratio(palette.text_primary, palette.canvas) >= 4.5,
+                "text_primary on canvas"
+            );
+            assert!(
+                contrast_ratio(palette.text_primary, palette.surface) >= 4.5,
+                "text_primary on surface"
+            );
+            assert!(
+                contrast_ratio(palette.text_primary, palette.surface_elevated) >= 4.5,
+                "text_primary on surface_elevated"
+            );
+            assert!(
+                contrast_ratio(palette.accent_fg, palette.accent) >= 4.5,
+                "accent_fg on accent"
+            );
+            assert!(
+                contrast_ratio(palette.text_secondary, palette.surface) >= 3.0,
+                "text_secondary on surface"
+            );
+            assert!(
+                contrast_ratio(palette.text_secondary, palette.canvas) >= 3.0,
+                "text_secondary on canvas"
+            );
+            assert!(
+                contrast_ratio(palette.error, palette.surface) >= 3.0,
+                "error on surface"
+            );
+            assert!(
+                contrast_ratio(palette.success, palette.surface) >= 3.0,
+                "success on surface"
+            );
+        }
+    }
 }

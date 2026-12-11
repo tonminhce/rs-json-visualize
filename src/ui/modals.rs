@@ -67,23 +67,35 @@ fn dialog_header(
     title: &str,
     subtitle: Option<&str>,
     palette: &ThemePalette,
+    reduced_motion: bool,
 ) -> bool {
     let mut close = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .font(medium_font(Tokens::FONT_DIALOG))
-                    .color(palette.text_primary),
-            );
-            if let Some(sub) = subtitle {
+    let total_w = ui.available_width();
+    let close_sz = Tokens::H_CONTROL_SM;
+    let text_w = (total_w - close_sz - Tokens::SPACE_SM).max(160.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(text_w);
                 ui.label(
-                    egui::RichText::new(sub)
-                        .font(FontId::proportional(Tokens::FONT_META))
-                        .color(palette.text_muted),
+                    egui::RichText::new(title)
+                        .font(medium_font(Tokens::FONT_DIALOG))
+                        .color(palette.text_primary),
                 );
-            }
-        });
+                if let Some(sub) = subtitle {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub)
+                                .font(FontId::proportional(Tokens::FONT_META))
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             if components::icon_button(
                 ui,
@@ -92,7 +104,7 @@ fn dialog_header(
                 false,
                 true,
                 palette,
-                false,
+                reduced_motion,
                 "Close (Esc)",
             )
             .clicked()
@@ -105,6 +117,26 @@ fn dialog_header(
     components::divider_h(ui, palette);
     ui.add_space(8.0);
     close
+}
+
+fn clamp_modal_inner_width(ctx: &egui::Context, target_inner_w: f32) -> f32 {
+    let screen = ctx.screen_rect();
+    target_inner_w.min((screen.width() - 60.0).max(240.0))
+}
+
+fn dialog_footer(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(12.0);
+    components::divider_h(ui, palette);
+    ui.add_space(10.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), Tokens::H_CONTROL),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    );
 }
 
 fn dialog_frame(palette: &ThemePalette) -> egui::Frame {
@@ -122,20 +154,22 @@ fn show_import_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 456.0);
     egui::Window::new("Import File or URL")
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(456.0, 290.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "Import Document",
                 Some("Load structured data from a remote URL or local filesystem."),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
@@ -146,32 +180,39 @@ fn show_import_modal(
                     .color(palette.text_secondary),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut app.import_url)
-                        .desired_width(316.0)
-                        .hint_text("https://example.com/data.json"),
-                );
-                let fetch_enabled = !app.import_url.trim().is_empty() && !app.import_fetching;
-                if components::primary_button(
-                    ui,
-                    if app.import_fetching {
-                        "Fetching..."
-                    } else {
-                        "Fetch URL"
-                    },
-                    fetch_enabled,
-                    palette,
-                )
-                .clicked()
-                    || (edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && fetch_enabled)
-                {
-                    let url = app.import_url.clone();
-                    app.start_fetch_url(url, ctx);
-                }
-            });
+            let fetch_lbl = if app.import_fetching {
+                "Fetching..."
+            } else {
+                "Fetch URL"
+            };
+            let fetch_w = components::measure_button_width(ui, fetch_lbl, true);
+            let input_w = (inner_w - fetch_w - Tokens::SPACE_SM).max(120.0);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, Tokens::H_CONTROL),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                    let edit = components::text_input_box(
+                        ui,
+                        &mut app.import_url,
+                        input_w,
+                        Tokens::H_CONTROL,
+                        "https://example.com/data.json",
+                        FontId::proportional(Tokens::FONT_SM),
+                        palette,
+                    );
+                    let fetch_enabled = !app.import_url.trim().is_empty() && !app.import_fetching;
+                    if components::primary_button(ui, fetch_lbl, fetch_enabled, palette).clicked()
+                        || (edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && fetch_enabled)
+                    {
+                        let url = app.import_url.clone();
+                        app.start_fetch_url(url, ctx);
+                    }
+                },
+            );
 
             ui.add_space(12.0);
             egui::Frame::NONE
@@ -180,7 +221,7 @@ fn show_import_modal(
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width((inner_w - 40.0).max(160.0));
                     ui.vertical_centered(|ui| {
                         let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                         icons::draw_icon(ui.painter(), icon_r, Icon::Upload, palette.text_muted);
@@ -195,7 +236,7 @@ fn show_import_modal(
                                 .size(Tokens::FONT_META)
                                 .color(palette.text_muted),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         if components::secondary_button(ui, "Browse Local File...", true, palette)
                             .clicked()
                         {
@@ -219,6 +260,7 @@ fn show_export_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 456.0);
     let viewport_world = app.current_viewport_world();
     let (est_w, est_h, downscaled) =
         estimate_export_dimensions(&app.layout, viewport_world, &app.export_config);
@@ -226,17 +268,18 @@ fn show_export_modal(
     egui::Window::new("Export Image")
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(456.0, 424.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "Export Graph Image",
                 Some("Render self-contained vector SVG or antialiased raster captures."),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
@@ -247,20 +290,26 @@ fn show_export_modal(
                     .color(palette.text_secondary),
             );
             ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut app.export_config.filename)
-                    .desired_width(f32::INFINITY),
+            components::text_input_box(
+                ui,
+                &mut app.export_config.filename,
+                inner_w,
+                Tokens::H_CONTROL,
+                "rs-json-visualize",
+                FontId::proportional(Tokens::FONT_SM),
+                palette,
             );
             ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(16.0, 8.0);
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new("Format")
                             .font(medium_font(Tokens::FONT_META))
                             .color(palette.text_secondary),
                     );
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     components::segmented_control(
                         ui,
                         Id::new("export_fmt_seg"),
@@ -274,14 +323,13 @@ fn show_export_modal(
                         app.reduced_motion,
                     );
                 });
-                ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new("Scope")
                             .font(medium_font(Tokens::FONT_META))
                             .color(palette.text_secondary),
                     );
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     components::segmented_control(
                         ui,
                         Id::new("export_scope_seg"),
@@ -296,29 +344,40 @@ fn show_export_modal(
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if app.export_config.format != ExportFormat::Svg {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Resolution")
-                            .font(medium_font(Tokens::FONT_META))
-                            .color(palette.text_secondary),
-                    );
-                    for (lbl, sc) in [("1x", 1.0_f32), ("2x", 2.0_f32)] {
-                        if ui
-                            .selectable_label((app.export_config.scale - sc).abs() < 0.05, lbl)
-                            .clicked()
-                        {
-                            app.export_config.scale = sc;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, Tokens::H_CONTROL_SM),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                        ui.label(
+                            egui::RichText::new("Resolution")
+                                .font(medium_font(Tokens::FONT_META))
+                                .color(palette.text_secondary),
+                        );
+                        let mut is_2x = (app.export_config.scale - 2.0).abs() < 0.2;
+                        if components::segmented_control(
+                            ui,
+                            Id::new("export_res_seg"),
+                            &mut is_2x,
+                            &[(false, None, "1x"), (true, None, "2x")],
+                            palette,
+                            app.reduced_motion,
+                        ) {
+                            app.export_config.scale = if is_2x { 2.0 } else { 1.0 };
                         }
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{est_w} x {est_h} px"))
-                            .font(FontId::monospace(Tokens::FONT_META))
-                            .color(palette.text_muted),
-                    );
-                });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{est_w} x {est_h} px"))
+                                    .font(FontId::monospace(Tokens::FONT_META))
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    },
+                );
                 if downscaled {
+                    ui.add_space(4.0);
                     ui.colored_label(
                         palette.warning,
                         "Auto-scaled to fit 8192px texture limit — choose SVG for unlimited zoom.",
@@ -339,36 +398,49 @@ fn show_export_modal(
                     .color(palette.text_secondary),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.export_config.bg_hex).desired_width(172.0),
-                );
-                let preview = parse_bg_color(&app.export_config.bg_hex);
-                let (pr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                if let Some(c) = preview {
-                    ui.painter()
-                        .rect_filled(pr, CornerRadius::same(Tokens::RADIUS_SM), c);
-                } else {
-                    ui.painter().rect_filled(
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, Tokens::H_CONTROL_SM),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                    components::text_input_box(
+                        ui,
+                        &mut app.export_config.bg_hex,
+                        172.0,
+                        Tokens::H_CONTROL_SM,
+                        "#111214 or transparent",
+                        FontId::monospace(Tokens::FONT_SM),
+                        palette,
+                    );
+                    let preview = parse_bg_color(&app.export_config.bg_hex);
+                    let (pr, _) =
+                        ui.allocate_exact_size(Vec2::splat(Tokens::H_CONTROL_SM), Sense::hover());
+                    if let Some(c) = preview {
+                        ui.painter()
+                            .rect_filled(pr, CornerRadius::same(Tokens::RADIUS_SM), c);
+                    } else {
+                        ui.painter().rect_filled(
+                            pr,
+                            CornerRadius::same(Tokens::RADIUS_SM),
+                            Color32::TRANSPARENT,
+                        );
+                        ui.painter().line_segment(
+                            [pr.left_bottom(), pr.right_top()],
+                            Stroke::new(1.25_f32, palette.error),
+                        );
+                    }
+                    ui.painter().rect_stroke(
                         pr,
                         CornerRadius::same(Tokens::RADIUS_SM),
-                        Color32::TRANSPARENT,
+                        Stroke::new(1.0_f32, palette.border_default),
+                        StrokeKind::Inside,
                     );
-                    ui.painter().line_segment(
-                        [pr.left_bottom(), pr.right_top()],
-                        Stroke::new(1.25_f32, palette.error),
-                    );
-                }
-                ui.painter().rect_stroke(
-                    pr,
-                    CornerRadius::same(Tokens::RADIUS_SM),
-                    Stroke::new(1.0_f32, palette.border_default),
-                    StrokeKind::Inside,
-                );
-            });
+                },
+            );
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                 for swatch in EXPORT_SWATCHES {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                     if swatch == "transparent" {
@@ -405,11 +477,9 @@ fn show_export_modal(
                 }
             });
 
-            ui.add_space(12.0);
-            components::divider_h(ui, palette);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            dialog_footer(ui, palette, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
                     let busy = app.export_in_flight;
                     if components::primary_button(
                         ui,
@@ -475,62 +545,78 @@ fn show_jq_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 540.0);
+    let max_scroll_h = (ctx.screen_rect().height() - 340.0).clamp(110.0, 200.0);
     egui::Window::new("JSON Query (jq)")
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(560.0, 424.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "JSON Query (jq)",
                 Some("Filter and reshape data with pipes, map(), select(), sort_by(), and object literals."),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("jq")
-                        .font(FontId::monospace(Tokens::FONT_BODY))
-                        .color(palette.text_muted),
-                );
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.jq_query)
-                        .desired_width(f32::INFINITY)
-                        .font(FontId::monospace(Tokens::FONT_BODY)),
-                );
-                if resp.changed() {
-                    if let Some(val) = &app.parsed_value {
-                        app.jq_preview = run_jq(&app.jq_query, val)
-                            .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()));
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, Tokens::H_CONTROL),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                    ui.label(
+                        egui::RichText::new("jq")
+                            .font(FontId::monospace(Tokens::FONT_BODY))
+                            .color(palette.text_muted),
+                    );
+                    let input_w = (inner_w - 26.0).max(160.0);
+                    let resp = components::text_input_box(
+                        ui,
+                        &mut app.jq_query,
+                        input_w,
+                        Tokens::H_CONTROL,
+                        ".catalog | map(.name)",
+                        FontId::monospace(Tokens::FONT_SM),
+                        palette,
+                    );
+                    if resp.changed() {
+                        if let Some(val) = &app.parsed_value {
+                            app.jq_preview = run_jq(&app.jq_query, val).and_then(|v| {
+                                serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+                            });
+                        }
                     }
-                }
-            });
+                },
+            );
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                 for preset in [
                     ".catalog | map(.name)",
                     ".catalog | map(select(.metrics.calories > 50))",
                     ".catalog | sort_by(.metrics.calories)",
                     ".catalog | length",
                 ] {
-                    if ui.small_button(preset).clicked() {
+                    if components::chip_button(ui, preset, palette).clicked() {
                         app.jq_query = preset.to_string();
                         if let Some(val) = &app.parsed_value {
-                            app.jq_preview = run_jq(&app.jq_query, val)
-                                .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()));
+                            app.jq_preview = run_jq(&app.jq_query, val).and_then(|v| {
+                                serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+                            });
                         }
                     }
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(
                 egui::RichText::new("Result Preview")
                     .font(medium_font(Tokens::FONT_META))
@@ -543,18 +629,20 @@ fn show_jq_modal(
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width((inner_w - 20.0).max(160.0));
                     egui::ScrollArea::vertical()
                         .id_salt("jq_preview_scroll")
-                        .max_height(195.0)
+                        .max_height(max_scroll_h)
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let content_w = (inner_w - 20.0).max(160.0);
+                            ui.set_width(content_w);
                             match &app.jq_preview {
                                 Ok(ok) => {
                                     let job = build_syntax_job(
                                         ok,
                                         FileFormat::Json,
                                         palette,
-                                        ui.available_width(),
+                                        content_w,
                                     );
                                     ui.label(job);
                                 }
@@ -565,9 +653,9 @@ fn show_jq_modal(
                         });
                 });
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            dialog_footer(ui, palette, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
                     let can_apply = app.jq_preview.is_ok();
                     if components::primary_button(ui, "Apply to Graph", can_apply, palette)
                         .clicked()
@@ -597,29 +685,35 @@ fn show_jsonpath_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 540.0);
+    let max_scroll_h = (ctx.screen_rect().height() - 340.0).clamp(110.0, 200.0);
     egui::Window::new("JSON Path")
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(560.0, 424.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "JSONPath Extractor",
                 Some("Query from root `$` with wildcards, recursive descent (`..`), slices, and filter predicates."),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
 
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut app.jsonpath_query)
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::monospace(Tokens::FONT_BODY))
-                    .hint_text("Enter JSONPath expression..."),
+            let resp = components::text_input_box(
+                ui,
+                &mut app.jsonpath_query,
+                inner_w,
+                Tokens::H_CONTROL,
+                "Enter JSONPath expression...",
+                FontId::monospace(Tokens::FONT_SM),
+                palette,
             );
             if resp.changed() {
                 if let Some(val) = &app.parsed_value {
@@ -628,15 +722,16 @@ fn show_jsonpath_modal(
                 }
             }
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                 for preset in [
                     "$.catalog[*].name",
                     "$..calories",
                     "$.catalog[?(@.metrics.calories < 60)].name",
                     "$.catalog[0:2]",
                 ] {
-                    if ui.small_button(preset).clicked() {
+                    if components::chip_button(ui, preset, palette).clicked() {
                         app.jsonpath_query = preset.to_string();
                         if let Some(val) = &app.parsed_value {
                             app.jsonpath_preview = run_jsonpath(&app.jsonpath_query, val)
@@ -646,7 +741,7 @@ fn show_jsonpath_modal(
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(
                 egui::RichText::new("Matches")
                     .font(medium_font(Tokens::FONT_META))
@@ -659,18 +754,20 @@ fn show_jsonpath_modal(
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width((inner_w - 20.0).max(160.0));
                     egui::ScrollArea::vertical()
                         .id_salt("jsonpath_preview_scroll")
-                        .max_height(195.0)
+                        .max_height(max_scroll_h)
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let content_w = (inner_w - 20.0).max(160.0);
+                            ui.set_width(content_w);
                             match &app.jsonpath_preview {
                                 Ok(ok) => {
                                     let job = build_syntax_job(
                                         ok,
                                         FileFormat::Json,
                                         palette,
-                                        ui.available_width(),
+                                        content_w,
                                     );
                                     ui.label(job);
                                 }
@@ -681,9 +778,9 @@ fn show_jsonpath_modal(
                         });
                 });
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            dialog_footer(ui, palette, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
                     let can_apply = app.jsonpath_preview.is_ok();
                     if components::primary_button(ui, "Apply to Graph", can_apply, palette)
                         .clicked()
@@ -713,15 +810,17 @@ fn show_schema_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 540.0);
+    let max_scroll_h = (ctx.screen_rect().height() - 280.0).clamp(130.0, 255.0);
     egui::Window::new("JSON Schema")
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(560.0, 464.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "JSON Schema Validation",
@@ -729,6 +828,7 @@ fn show_schema_modal(
                     "Validate live edits against Draft-04/07/2020-12 schemas with $ref resolution.",
                 ),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
@@ -739,18 +839,20 @@ fn show_schema_modal(
                 ui.fonts(|f| f.layout_job(job))
             };
 
+            let code_w = (inner_w - 16.0).max(160.0);
             egui::Frame::NONE
                 .fill(palette.canvas)
                 .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
-                .inner_margin(egui::Margin::same(6))
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
+                    ui.set_width(code_w);
                     egui::ScrollArea::vertical()
                         .id_salt("schema_editor_scroll")
-                        .max_height(265.0)
+                        .max_height(max_scroll_h)
                         .show(ui, |ui| {
                             ui.add_sized(
-                                Vec2::new(ui.available_width(), 255.0),
+                                Vec2::new(code_w, (max_scroll_h - 6.0).max(120.0)),
                                 egui::TextEdit::multiline(&mut app.schema_editor_text)
                                     .code_editor()
                                     .frame(false)
@@ -776,8 +878,7 @@ fn show_schema_modal(
                 }
             }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            dialog_footer(ui, palette, |ui| {
                 if components::secondary_button(ui, "Infer Schema from Data", true, palette)
                     .clicked()
                 {
@@ -786,6 +887,7 @@ fn show_schema_modal(
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
                     if components::primary_button(ui, "Apply Schema", true, palette).clicked() {
                         match content_to_value(&app.schema_editor_text, FileFormat::Json) {
                             Ok(schema_val) => {
@@ -821,15 +923,17 @@ fn show_typegen_modal(
     y_slide: f32,
 ) {
     let mut close_now = false;
+    let inner_w = clamp_modal_inner_width(ctx, 560.0);
+    let max_scroll_h = (ctx.screen_rect().height() - 250.0).clamp(140.0, 320.0);
     egui::Window::new("Generate Types")
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
+        .auto_sized()
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
-        .fixed_size(Vec2::new(580.0, 474.0))
         .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            ui.set_width(inner_w);
             if dialog_header(
                 ui,
                 "Generate Types",
@@ -837,66 +941,77 @@ fn show_typegen_modal(
                     "Infer strong interfaces and structs directly from the parsed data structure.",
                 ),
                 palette,
+                app.reduced_motion,
             ) {
                 close_now = true;
             }
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Target:")
-                        .font(medium_font(Tokens::FONT_META))
-                        .color(palette.text_secondary),
-                );
-                egui::ComboBox::from_id_salt("typegen_lang_combo")
-                    .width(210.0)
-                    .selected_text(app.typegen_lang.label())
-                    .show_ui(ui, |ui| {
-                        for lang in TypeLanguage::ALL {
-                            if ui
-                                .selectable_label(app.typegen_lang == lang, lang.label())
-                                .clicked()
-                            {
-                                app.typegen_lang = lang;
-                                if let Some(val) = &app.parsed_value {
-                                    app.typegen_output = generate_types(val, lang);
+            let combo_w = if inner_w < 430.0 { 130.0 } else { 196.0 };
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, Tokens::H_CONTROL),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                    ui.spacing_mut().interact_size.y = Tokens::H_CONTROL;
+                    ui.label(
+                        egui::RichText::new("Target:")
+                            .font(medium_font(Tokens::FONT_META))
+                            .color(palette.text_secondary),
+                    );
+                    egui::ComboBox::from_id_salt("typegen_lang_combo")
+                        .width(combo_w)
+                        .selected_text(app.typegen_lang.label())
+                        .show_ui(ui, |ui| {
+                            for lang in TypeLanguage::ALL {
+                                if ui
+                                    .selectable_label(app.typegen_lang == lang, lang.label())
+                                    .clicked()
+                                {
+                                    app.typegen_lang = lang;
+                                    if let Some(val) = &app.parsed_value {
+                                        app.typegen_output = generate_types(val, lang);
+                                    }
                                 }
                             }
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = Tokens::SPACE_SM;
+                        if components::primary_button(ui, "Save File...", true, palette).clicked() {
+                            let ext = app.typegen_lang.file_extension();
+                            let filename = format!("types.{ext}");
+                            match platform::save_text_file(
+                                &filename,
+                                app.typegen_lang.label(),
+                                ext,
+                                &app.typegen_output,
+                            ) {
+                                Ok(Some(msg)) => app.show_toast(msg, false),
+                                Ok(None) => {}
+                                Err(e) => app.show_toast(e, true),
+                            }
+                        }
+                        if components::secondary_button(ui, "Copy Code", true, palette).clicked() {
+                            ctx.copy_text(app.typegen_output.clone());
+                            app.show_toast("Copied generated types", false);
                         }
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if components::primary_button(ui, "Save File...", true, palette).clicked() {
-                        let ext = app.typegen_lang.file_extension();
-                        let filename = format!("types.{ext}");
-                        match platform::save_text_file(
-                            &filename,
-                            app.typegen_lang.label(),
-                            ext,
-                            &app.typegen_output,
-                        ) {
-                            Ok(Some(msg)) => app.show_toast(msg, false),
-                            Ok(None) => {}
-                            Err(e) => app.show_toast(e, true),
-                        }
-                    }
-                    if components::secondary_button(ui, "Copy Code", true, palette).clicked() {
-                        ctx.copy_text(app.typegen_output.clone());
-                        app.show_toast("Copied generated types", false);
-                    }
-                });
-            });
+                },
+            );
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            let box_w = (inner_w - 20.0).max(160.0);
             egui::Frame::NONE
                 .fill(palette.canvas)
                 .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(box_w);
                     egui::ScrollArea::both()
                         .id_salt("typegen_output_scroll")
-                        .max_height(335.0)
+                        .max_height(max_scroll_h)
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width(box_w);
                             let mut output_ro = app.typegen_output.clone();
                             ui.add(
                                 egui::TextEdit::multiline(&mut output_ro)

@@ -94,9 +94,8 @@ function wirePanelLifecycle(context, panel, getInitialPayload, documentToTrack, 
   const onThemeChange = vscode.window.onDidChangeActiveColorTheme(() => {
     if (!isReady) return;
     panel.webview.postMessage({
-      type: "rs-json-visualize:load",
-      theme: getThemeString(),
-      fitView: false,
+      type: "rs-json-visualize:preferences",
+      preferences: { theme: getThemeString() },
     });
   });
 
@@ -104,9 +103,8 @@ function wirePanelLifecycle(context, panel, getInitialPayload, documentToTrack, 
     if (!isReady) return;
     if (ev.affectsConfiguration("rs-json-visualize.autoCollapseThreshold")) {
       panel.webview.postMessage({
-        type: "rs-json-visualize:load",
-        autoCollapseThreshold: getAutoCollapseThreshold(),
-        fitView: false,
+        type: "rs-json-visualize:preferences",
+        preferences: { autoCollapseThreshold: getAutoCollapseThreshold() },
       });
     }
   });

@@ -41,6 +41,7 @@ pub enum Icon {
     TreeView,
     FileCode,
     Keyboard,
+    ExternalLink,
 }
 
 /// Draws crisp optical vector icons aligned on a uniform stroke grid.
@@ -606,6 +607,20 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for dx in [-s * 0.20, 0.0, s * 0.20] {
                 painter.circle_filled(Pos2::new(c.x + dx, c.y - s * 0.06), s * 0.04, color);
             }
+        }
+        Icon::ExternalLink => {
+            let b = rect.shrink(s * 0.16);
+            painter.line_segment([b.left_top(), Pos2::new(c.x - s * 0.04, b.min.y)], stroke);
+            painter.line_segment([b.left_top(), b.left_bottom()], stroke);
+            painter.line_segment([b.left_bottom(), b.right_bottom()], stroke);
+            painter.line_segment(
+                [b.right_bottom(), Pos2::new(b.max.x, c.y + s * 0.04)],
+                stroke,
+            );
+            let tip = b.right_top();
+            painter.line_segment([c + Vec2::new(-s * 0.08, s * 0.08), tip], stroke);
+            painter.line_segment([tip - Vec2::new(s * 0.22, 0.0), tip], stroke);
+            painter.line_segment([tip + Vec2::new(0.0, s * 0.22), tip], stroke);
         }
     }
 }
