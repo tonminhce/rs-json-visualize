@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, FontFamily, Pos2, Rect};
 use image::{ImageFormat, Rgba, RgbaImage};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -867,15 +868,14 @@ pub fn render_graph_rgba(
     Ok(img)
 }
 
-pub fn save_export_image(
-    path: &Path,
+pub fn encode_export_bytes(
     config: &ExportConfig,
     graph: &GraphData,
     layout: &LayoutResult,
     collapsed: &HashSet<Vec<PathSegment>>,
     palette: &ThemePalette,
     viewport_world: Option<Rect>,
-) -> Result<(), String> {
+) -> Result<(Vec<u8>, &'static str), String> {
     let bg = parse_bg_color(&config.bg_hex);
     match config.format {
         ExportFormat::Svg => {
@@ -888,7 +888,7 @@ pub fn save_export_image(
                 viewport_world,
                 config.scope,
             );
-            std::fs::write(path, svg).map_err(|e| format!("Failed to write SVG: {e}"))
+            Ok((svg.into_bytes(), "image/svg+xml"))
         }
         ExportFormat::Png => {
             let rgba = render_graph_rgba(
@@ -901,8 +901,12 @@ pub fn save_export_image(
                 viewport_world,
                 config.scope,
             )?;
-            rgba.save_with_format(path, ImageFormat::Png)
-                .map_err(|e| format!("Failed to write PNG: {e}"))
+            let mut buf = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            image::DynamicImage::ImageRgba8(rgba)
+                .write_to(&mut cursor, ImageFormat::Png)
+                .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+            Ok((buf, "image/png"))
         }
         ExportFormat::Jpeg => {
             let bg_for_jpeg = bg.unwrap_or(palette.grid_bg);
@@ -916,13 +920,33 @@ pub fn save_export_image(
                 viewport_world,
                 config.scope,
             )?;
+            let mut buf = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut buf);
             let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
-            rgb.save_with_format(path, ImageFormat::Jpeg)
-                .map_err(|e| format!("Failed to write JPEG: {e}"))
+            image::DynamicImage::ImageRgb8(rgb)
+                .write_to(&mut cursor, ImageFormat::Jpeg)
+                .map_err(|e| format!("Failed to encode JPEG: {e}"))?;
+            Ok((buf, "image/jpeg"))
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_export_image(
+    path: &Path,
+    config: &ExportConfig,
+    graph: &GraphData,
+    layout: &LayoutResult,
+    collapsed: &HashSet<Vec<PathSegment>>,
+    palette: &ThemePalette,
+    viewport_world: Option<Rect>,
+) -> Result<(), String> {
+    let (bytes, _) =
+        encode_export_bytes(config, graph, layout, collapsed, palette, viewport_world)?;
+    std::fs::write(path, bytes).map_err(|e| format!("Failed to write export: {e}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn copy_graph_to_clipboard(
     config: &ExportConfig,
     graph: &GraphData,

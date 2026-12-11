@@ -1,9 +1,10 @@
-use crate::app::{detect_format_from_text, ActiveModal, JsonGraphApp};
+use crate::app::{ActiveModal, JsonGraphApp};
 use crate::export::{
     estimate_export_dimensions, parse_bg_color, ExportFormat, ExportScope, EXPORT_SWATCHES,
 };
 use crate::formats::{content_to_value, FileFormat};
 use crate::graph::{format_json_path, PathSegment, RowKind};
+use crate::platform;
 use crate::theme::ThemePalette;
 use crate::tools::{
     jq::run_jq,
@@ -325,7 +326,7 @@ fn show_import_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         && fetch_enabled)
                 {
                     let url = app.import_url.clone();
-                    app.start_fetch_url(url);
+                    app.start_fetch_url(url, ctx);
                 }
             });
 
@@ -358,29 +359,9 @@ fn show_import_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         );
                         ui.add_space(10.0);
                         if ui.button("Browse Local File...").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter(
-                                    "Data Files",
-                                    &["json", "jsonc", "yaml", "yml", "xml", "csv"],
-                                )
-                                .pick_file()
-                            {
-                                match std::fs::read_to_string(&path) {
-                                    Ok(content) => {
-                                        let fmt = path
-                                            .extension()
-                                            .and_then(|e| e.to_str())
-                                            .and_then(FileFormat::from_extension)
-                                            .unwrap_or_else(|| detect_format_from_text(&content));
-                                        app.set_document(content, fmt, true);
-                                        app.show_toast("Imported local file", false);
-                                        close_now = true;
-                                    }
-                                    Err(err) => {
-                                        app.show_toast(format!("Failed to read file: {err}"), true);
-                                    }
-                                }
-                            }
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            app.file_import_rx = Some(rx);
+                            platform::pick_local_file(ctx.clone(), tx);
                         }
                     });
                 });
@@ -556,19 +537,26 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         )
                         .clicked()
                     {
-                        let base = if app.export_config.filename.trim().is_empty() {
-                            "rs-json-visualize"
-                        } else {
-                            app.export_config.filename.trim()
-                        };
-                        let ext = app.export_config.format.extension();
-                        let suggested = format!("{base}.{ext}");
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(&suggested)
-                            .add_filter(app.export_config.format.label(), &[ext])
-                            .save_file()
+                        #[cfg(not(target_arch = "wasm32"))]
                         {
-                            app.start_export_save(path, palette.clone());
+                            let base = if app.export_config.filename.trim().is_empty() {
+                                "rs-json-visualize"
+                            } else {
+                                app.export_config.filename.trim()
+                            };
+                            let ext = app.export_config.format.extension();
+                            let suggested = format!("{base}.{ext}");
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(&suggested)
+                                .add_filter(app.export_config.format.label(), &[ext])
+                                .save_file()
+                            {
+                                app.start_export_save(path, palette.clone());
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            app.export_download_web(palette.clone());
                         }
                     }
 
@@ -583,7 +571,10 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         )
                         .clicked()
                     {
+                        #[cfg(not(target_arch = "wasm32"))]
                         app.start_export_clipboard(palette.clone());
+                        #[cfg(target_arch = "wasm32")]
+                        app.export_clipboard_web(palette.clone());
                     }
                 });
             });
@@ -940,15 +931,15 @@ fn show_typegen_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &The
                     if ui.button("Save File...").clicked() {
                         let ext = app.typegen_lang.file_extension();
                         let filename = format!("types.{ext}");
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(&filename)
-                            .add_filter(app.typegen_lang.label(), &[ext])
-                            .save_file()
-                        {
-                            match std::fs::write(&path, &app.typegen_output) {
-                                Ok(_) => app.show_toast(format!("Saved {filename}"), false),
-                                Err(e) => app.show_toast(format!("Save failed: {e}"), true),
-                            }
+                        match platform::save_text_file(
+                            &filename,
+                            app.typegen_lang.label(),
+                            ext,
+                            &app.typegen_output,
+                        ) {
+                            Ok(Some(msg)) => app.show_toast(msg, false),
+                            Ok(None) => {}
+                            Err(e) => app.show_toast(e, true),
                         }
                     }
                     if ui.button("Copy Code").clicked() {

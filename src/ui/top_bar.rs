@@ -1,5 +1,6 @@
 use crate::app::{ActiveModal, JsonGraphApp, ViewMode};
 use crate::formats::{default_sample_json, value_to_content, FileFormat};
+use crate::platform;
 use crate::theme::ThemePalette;
 use crate::ui::icons::{self, Icon};
 use eframe::egui::{self, Color32, Stroke, Vec2};
@@ -160,7 +161,7 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                     .clicked()
                     {
                         app.is_fullscreen = !app.is_fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.is_fullscreen));
+                        platform::toggle_fullscreen(ctx, app.is_fullscreen);
                     }
 
                     let theme_icon = if app.dark_mode { Icon::Sun } else { Icon::Moon };
@@ -239,19 +240,14 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
 
 fn save_text_file(app: &mut JsonGraphApp) {
     let default_name = format!("data.{}", app.format.extension());
-    if let Some(path) = rfd::FileDialog::new()
-        .set_file_name(&default_name)
-        .add_filter("Data File", &[app.format.extension()])
-        .save_file()
-    {
-        let content = if let Some(val) = &app.parsed_value {
-            value_to_content(val, app.format, true).unwrap_or_else(|_| app.text.clone())
-        } else {
-            app.text.clone()
-        };
-        match std::fs::write(&path, content) {
-            Ok(_) => app.show_toast("Saved file successfully", false),
-            Err(e) => app.show_toast(format!("Save failed: {e}"), true),
-        }
+    let content = if let Some(val) = &app.parsed_value {
+        value_to_content(val, app.format, true).unwrap_or_else(|_| app.text.clone())
+    } else {
+        app.text.clone()
+    };
+    match platform::save_text_file(&default_name, "Data File", app.format.extension(), &content) {
+        Ok(Some(msg)) => app.show_toast(msg, false),
+        Ok(None) => {}
+        Err(e) => app.show_toast(e, true),
     }
 }

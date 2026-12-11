@@ -1,34 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod export;
-mod formats;
-mod graph;
-mod theme;
-mod tools;
-mod ui;
-
-use app::JsonGraphApp;
-use eframe::egui;
-use std::path::PathBuf;
-
-fn parse_screenshot_arg() -> Option<PathBuf> {
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_screenshot_arg() -> Option<std::path::PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
         if s == "--screenshot" {
-            return args.next().map(PathBuf::from);
+            return args.next().map(std::path::PathBuf::from);
         }
         if let Some(rest) = s.strip_prefix("--screenshot=") {
             if !rest.is_empty() {
-                return Some(PathBuf::from(rest));
+                return Some(std::path::PathBuf::from(rest));
             }
         }
     }
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
+    use eframe::egui;
+    use rs_json_visualize_core::app::JsonGraphApp;
+
     let screenshot_path = parse_screenshot_arg();
     let is_screenshot = screenshot_path.is_some();
 
@@ -70,3 +63,6 @@ fn main() -> eframe::Result<()> {
         Box::new(move |_cc| Ok(Box::new(JsonGraphApp::new(screenshot_path)))),
     )
 }
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

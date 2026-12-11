@@ -1,7 +1,7 @@
 use super::{parser::ROW_HEIGHT, GraphData, LayoutDirection, PathSegment};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use web_time::Instant;
 
 const CROSS_GAP: f32 = 24.0;
 const MAIN_GAP: f32 = 96.0;

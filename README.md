@@ -1,27 +1,51 @@
 # rs-json-visualize
 
-A high-performance native Rust desktop application built with `eframe` / `egui` for visualizing, editing, querying, and converting structured data (`JSON`, `JSONC`, `YAML`, `XML`, `CSV`).
+High-performance full-suite data visualization application written in **Rust** (`eframe` / `egui` + WebAssembly), featuring an interactive graph canvas, tree view, syntax-highlighted editor, multi-format transforms (`JSON`, `JSONC`, `YAML`, `XML`, `CSV`), `jq` & `JSONPath` queries, `JSON Schema` validation, and 6-language type generation.
 
-## Features
+All targets share the exact same Rust engine (`src/`):
 
-- **Interactive Graph & Tree Views**: Smooth pan/zoom canvas with cubic Bezier edges, color swatches, clickable URLs, inline node collapse/expand, minimap, keyboard navigation (`Arrow` keys / `F` / `B`), and virtualized Tree Inspector.
-- **High-Performance Engine**: Iterative heap-backed parser (safe for deep nesting), `O(visible)` top-down subtree pruning layout, uniform spatial grid index for `O(1)` frustum culling and hit-testing, LOD rendering, debounced background parsing, and automatic partial-collapse for large graphs.
-- **Multi-Format Editor**: Synchronized virtualized line-number gutter, memoized syntax highlighting for JSON/JSONC, YAML, XML, and CSV, live/manual transform mode, format/minify, and memory-bounded undo/redo.
-- **Built-In Developer Tools**:
-  - `jq`-style query evaluator (preserving 64-bit integer precision)
-  - `JSONPath` evaluator with filters, slices, and recursive descent
-  - `JSON Schema` validator and schema generator
-  - Type generation for TypeScript, TypeScript (combined), Go, JSON Schema, Kotlin, and Rust (`serde`)
-- **Async Export**: Self-contained vector `SVG` export and multi-scale `PNG` / `JPEG` image export (full graph or current viewport) plus clipboard copy.
+- **Native Desktop App**: Cross-platform native binary (`cargo run --release`)
+- **Web App & Embeddable Widget** (`web/`): Compiled to WebAssembly (`index.html` full editor & `widget.html` embeddable widget)
+- **Chrome Extension** (`chrome-extension/`): Manifest V3 extension (auto-detects JSON pages with a `Raw | Graph` toggle + toolbar Editor tab)
+- **VS Code Extension** (`vscode-extension/`): Live interactive side-panel preview for `.json`, `.jsonc`, `.yaml`, `.yml`, `.xml`, and `.csv`
 
-## Build & Run
+## Highlights
 
-```sh
+- **O(visible) Graph Layout & Frustum Culling**: Uniform `512px` spatial hash grid (`SpatialIndex`), zero-allocation frame culling, smooth logarithmic zoom (`min_zoom` scales dynamically to huge graphs), and level-of-detail (LOD) rendering.
+- **No Node-Limit Paywall**: Supports configurable auto-collapse thresholds (`500`, `1500`, `5000`, `15000`, or `Off`) for multi-thousand-node graphs.
+- **Depth-Safe Iterative Parser**: Handles deeply nested data (`500+` nesting levels) without call-stack overflow.
+- **Self-Contained Exports**: Export Full Graph or Current Viewport as pure vector SVG, antialiased 1x/2x PNG, or JPEG.
+- **Query & Schema Tools**: Built-in `jq`, `JSONPath` (with filters and recursive descent), `JSON Schema` validator (`Draft-04`/`07`/`2020-12` + `$ref`), and TypeScript / Go / Rust / Kotlin / JSON Schema generators.
+
+## Quick Build
+
+### Native Desktop App
+
+```bash
+cargo test
+cargo build --release
 cargo run --release
 ```
 
-Run tests:
+### Build Everything (Desktop + Web/WASM + Chrome Store ZIP + VS Code Extension)
 
-```sh
-cargo test
+Prerequisite: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` matching the version in `Cargo.lock`.
+
+```powershell
+./scripts/build-all.ps1
 ```
+
+This outputs:
+- Native release binary in `target/release/`
+- WebAssembly bundle in `web/pkg/`
+- Unpacked Chrome Extension in `chrome-extension/` and Chrome Web Store package at `dist/rs-json-visualize-chrome-extension.zip`
+- VS Code Extension WebAssembly bundle in `vscode-extension/webview/wasm/`
+
+## Installing Extensions
+
+### Google Chrome
+- **Local Testing**: Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `chrome-extension/`.
+- **Chrome Web Store**: Upload `dist/rs-json-visualize-chrome-extension.zip` directly in the Chrome Web Store Developer Dashboard.
+
+### Visual Studio Code
+- Symlink or copy `vscode-extension/` into `~/.vscode/extensions/rs-json-visualize` (after building WASM assets via `./scripts/build-all.ps1`), or package it with `@vscode/vsce`.

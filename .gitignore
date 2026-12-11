@@ -1,8 +1,9 @@
 /target
 /shots
-*.png
-*.jpg
-*.jpeg
+/dist
+/web/pkg
+/chrome-extension/wasm
+/vscode-extension/webview/wasm
 *.log
 .DS_Store
 Thumbs.db

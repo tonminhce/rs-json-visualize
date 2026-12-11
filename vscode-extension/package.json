@@ -1,0 +1,83 @@
+{
+  "name": "rs-json-visualize",
+  "version": "0.1.0",
+  "displayName": "RS JSON Visualize",
+  "description": "High-performance Rust & WebAssembly interactive graph visualizer for JSON, JSONC, YAML, XML, and CSV files.",
+  "license": "Apache-2.0",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#181A20",
+    "theme": "dark"
+  },
+  "categories": [
+    "Visualization"
+  ],
+  "keywords": [
+    "json",
+    "jsonc",
+    "yaml",
+    "xml",
+    "csv",
+    "visualizer",
+    "graph",
+    "rust",
+    "wasm"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.{json,jsonc,yaml,yml,xml,csv}"
+  ],
+  "main": "./ext/extension.js",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "rs-json-visualize.start",
+        "title": "Visualize Data in Graph",
+        "category": "RS JSON Visualize",
+        "icon": {
+          "light": "./assets/toolbar-icon-light.svg",
+          "dark": "./assets/toolbar-icon-dark.svg"
+        }
+      },
+      {
+        "command": "rs-json-visualize.start.specific",
+        "title": "Visualize Specific Content in Graph",
+        "category": "RS JSON Visualize"
+      },
+      {
+        "command": "rs-json-visualize.start.selected",
+        "title": "Visualize Selected Text in Graph",
+        "category": "RS JSON Visualize"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "rs-json-visualize.start.selected",
+          "when": "editorHasSelection",
+          "group": "navigation"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "rs-json-visualize.start",
+          "when": "resourceExtname == .json || resourceExtname == .jsonc || resourceExtname == .yaml || resourceExtname == .yml || resourceExtname == .xml || resourceExtname == .csv || editorLangId == json || editorLangId == jsonc || editorLangId == yaml || editorLangId == xml || editorLangId == csv",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "RS JSON Visualize",
+      "properties": {
+        "rs-json-visualize.autoCollapseThreshold": {
+          "type": "integer",
+          "default": 1500,
+          "minimum": 0,
+          "description": "Automatically collapse deep subtrees when node count exceeds this threshold (0 disables auto-collapse)."
+        }
+      }
+    }
+  }
+}

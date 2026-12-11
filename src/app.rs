@@ -1,4 +1,8 @@
-use crate::export::{copy_graph_to_clipboard, save_export_image, ExportConfig};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::export::{copy_graph_to_clipboard, save_export_image};
+#[cfg(target_arch = "wasm32")]
+use crate::export::{encode_export_bytes, ExportFormat};
+use crate::export::ExportConfig;
 use crate::formats::{content_to_value, default_sample_json, value_to_content, FileFormat};
 use crate::graph::{
     collect_auto_collapse_paths, collect_root_collapse_paths,
@@ -6,6 +10,7 @@ use crate::graph::{
     parser::parse_graph,
     prune_collapsed_paths, GraphData, LayoutDirection, PathSegment,
 };
+use crate::platform::{self, HostDocumentUpdate, ImportedLocalFile};
 use crate::theme::{apply_egui_visuals, ThemePalette};
 use crate::tools::{
     schema::{default_sample_schema, validate_schema, SchemaError},
@@ -20,7 +25,14 @@ use std::sync::{
     mpsc::{self, Receiver},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMode {
+    Editor,
+    Widget,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -180,6 +192,10 @@ pub struct JsonGraphApp {
     pub node_edit_buffer: String,
     pub node_edit_error: Option<String>,
 
+    pub app_mode: AppMode,
+    pub host_rx: Option<Receiver<HostDocumentUpdate>>,
+    pub file_import_rx: Option<Receiver<Result<ImportedLocalFile, String>>>,
+
     pub import_url: String,
     pub import_fetching: bool,
     pub import_rx: Option<Receiver<Result<(String, Option<FileFormat>), String>>>,
@@ -209,12 +225,31 @@ pub struct JsonGraphApp {
     // Automated screenshot capture (`--screenshot <file.png>`)
     pub screenshot_path: Option<PathBuf>,
     pub frame_count: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     pub screenshot_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub screenshot_saved: bool,
 }
 
 impl JsonGraphApp {
     pub fn new(screenshot_path: Option<PathBuf>) -> Self {
+        Self::new_with_mode(AppMode::Editor, screenshot_path, None)
+    }
+
+    pub fn new_web(mode: AppMode, host_rx: Receiver<HostDocumentUpdate>) -> Self {
+        let mut app = Self::new_with_mode(mode, None, Some(host_rx));
+        if mode == AppMode::Widget {
+            app.editor_collapsed = true;
+            app.selected_node_id = None;
+        }
+        app
+    }
+
+    fn new_with_mode(
+        app_mode: AppMode,
+        screenshot_path: Option<PathBuf>,
+        host_rx: Option<Receiver<HostDocumentUpdate>>,
+    ) -> Self {
         let initial_text = default_sample_json();
         let initial_lines = count_lines(&initial_text);
         let initial_value = content_to_value(&initial_text, FileFormat::Json).ok();
@@ -290,6 +325,9 @@ impl JsonGraphApp {
             node_edit_active: false,
             node_edit_buffer: String::new(),
             node_edit_error: None,
+            app_mode,
+            host_rx,
+            file_import_rx: None,
             import_url: String::new(),
             import_fetching: false,
             import_rx: None,
@@ -309,7 +347,9 @@ impl JsonGraphApp {
             toast: None,
             screenshot_path,
             frame_count: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             screenshot_requested: false,
+            #[cfg(not(target_arch = "wasm32"))]
             screenshot_saved: false,
         }
     }
@@ -458,13 +498,18 @@ impl JsonGraphApp {
         }
     }
 
-    /// Triggers either an immediate parse (for small docs) or a non-blocking background worker parse (for larger docs).
+    /// Triggers either an immediate parse (for small docs / WASM) or a non-blocking background worker parse (native large docs).
     pub fn reparse_and_relayout(&mut self, fit_view: bool) {
         self.pending_reparse_at = None;
         self.parse_gen = self.parse_gen.wrapping_add(1);
         let gen_id = self.parse_gen;
 
-        if self.text.len() <= 24_576 {
+        #[cfg(target_arch = "wasm32")]
+        let run_inline = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let run_inline = self.text.len() <= 24_576;
+
+        if run_inline {
             let result = run_parse_job(
                 gen_id,
                 &self.text,
@@ -478,29 +523,32 @@ impl JsonGraphApp {
             return;
         }
 
-        let text = self.text.clone();
-        let format = self.format;
-        let collapsed = self.collapsed_paths.clone();
-        let direction = self.direction;
-        let partial = self.partial_render_enabled;
-        let threshold = self.auto_collapse_threshold;
-        self.pending_fit_after_reparse = fit_view;
-        self.parse_in_flight = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let text = self.text.clone();
+            let format = self.format;
+            let collapsed = self.collapsed_paths.clone();
+            let direction = self.direction;
+            let partial = self.partial_render_enabled;
+            let threshold = self.auto_collapse_threshold;
+            self.pending_fit_after_reparse = fit_view;
+            self.parse_in_flight = true;
 
-        let (tx, rx) = mpsc::channel();
-        self.parse_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = run_parse_job(
-                gen_id,
-                &text,
-                format,
-                &collapsed,
-                direction,
-                partial,
-                threshold,
-            );
-            let _ = tx.send(res);
-        });
+            let (tx, rx) = mpsc::channel();
+            self.parse_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = run_parse_job(
+                    gen_id,
+                    &text,
+                    format,
+                    &collapsed,
+                    direction,
+                    partial,
+                    threshold,
+                );
+                let _ = tx.send(res);
+            });
+        }
     }
 
     fn apply_parse_job_result(&mut self, res: ParseJobResult, fit_view: bool) {
@@ -833,7 +881,7 @@ impl JsonGraphApp {
         }
     }
 
-    pub fn start_fetch_url(&mut self, url: String) {
+    pub fn start_fetch_url(&mut self, url: String, ctx: &egui::Context) {
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -846,37 +894,10 @@ impl JsonGraphApp {
         let (tx, rx) = mpsc::channel();
         self.import_fetching = true;
         self.import_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let agent = ureq::Agent::config_builder()
-                .tls_config(
-                    ureq::tls::TlsConfig::builder()
-                        .provider(ureq::tls::TlsProvider::NativeTls)
-                        .build(),
-                )
-                .build()
-                .new_agent();
-            let res = agent
-                .get(&final_url)
-                .call()
-                .map_err(|e| format!("Network request failed: {e}"))
-                .and_then(|mut resp| {
-                    resp.body_mut()
-                        .read_to_string()
-                        .map_err(|e| format!("Failed reading response body: {e}"))
-                })
-                .map(|body| {
-                    let ext_fmt = final_url
-                        .split('?')
-                        .next()
-                        .and_then(|u| u.rsplit('.').next())
-                        .and_then(FileFormat::from_extension);
-                    (body, ext_fmt)
-                });
-            let _ = tx.send(res);
-        });
+        platform::fetch_url(final_url, ctx.clone(), tx);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_export_save(&mut self, path: PathBuf, palette: ThemePalette) {
         let config = self.export_config.clone();
         let graph = Arc::clone(&self.graph);
@@ -907,6 +928,7 @@ impl JsonGraphApp {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_export_clipboard(&mut self, palette: ThemePalette) {
         let config = self.export_config.clone();
         let graph = Arc::clone(&self.graph);
@@ -931,7 +953,139 @@ impl JsonGraphApp {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn export_download_web(&mut self, palette: ThemePalette) {
+        let viewport_world = self.current_viewport_world();
+        let base = if self.export_config.filename.trim().is_empty() {
+            "rs-json-visualize"
+        } else {
+            self.export_config.filename.trim()
+        };
+        let filename = format!("{base}.{}", self.export_config.format.extension());
+        match encode_export_bytes(
+            &self.export_config,
+            &self.graph,
+            &self.layout,
+            &self.collapsed_paths,
+            &palette,
+            viewport_world,
+        )
+        .and_then(|(bytes, mime)| platform::download_binary_file(&filename, &bytes, mime))
+        {
+            Ok(msg) => {
+                self.show_toast(msg, false);
+                if self.active_modal == Some(ActiveModal::Export) {
+                    self.active_modal = None;
+                }
+            }
+            Err(err) => self.show_toast(err, true),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn export_clipboard_web(&mut self, palette: ThemePalette) {
+        let viewport_world = self.current_viewport_world();
+        let mut png_cfg = self.export_config.clone();
+        png_cfg.format = ExportFormat::Png;
+        let base = if png_cfg.filename.trim().is_empty() {
+            "rs-json-visualize"
+        } else {
+            png_cfg.filename.trim()
+        };
+        let filename = format!("{base}.png");
+        match encode_export_bytes(
+            &png_cfg,
+            &self.graph,
+            &self.layout,
+            &self.collapsed_paths,
+            &palette,
+            viewport_world,
+        )
+        .and_then(|(bytes, _)| platform::copy_png_or_download_web(&filename, &bytes))
+        {
+            Ok(msg) => self.show_toast(msg, false),
+            Err(err) => self.show_toast(err, true),
+        }
+    }
+
     pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // 0. Incoming host messages (Chrome extension / VS Code extension / widget postMessage)
+        let mut host_updates = Vec::new();
+        if let Some(rx) = &self.host_rx {
+            while let Ok(upd) = rx.try_recv() {
+                host_updates.push(upd);
+            }
+        }
+        for upd in host_updates {
+            let mut need_relayout = false;
+            if let Some(dark) = upd.dark_mode {
+                self.dark_mode = dark;
+            }
+            if let Some(dir) = upd.direction {
+                if self.direction != dir {
+                    self.direction = dir;
+                    need_relayout = true;
+                }
+            }
+            if let Some(thresh) = upd.auto_collapse_threshold {
+                self.auto_collapse_threshold = thresh;
+            }
+            if let Some(new_text) = upd.text {
+                let fmt = upd
+                    .format
+                    .unwrap_or_else(|| detect_format_from_text(&new_text));
+                self.collapsed_paths.clear();
+                self.text = new_text;
+                self.format = fmt;
+                self.tree_initialized = false;
+                self.on_text_edited();
+                self.reparse_and_relayout(upd.fit_view);
+            } else if need_relayout {
+                self.relayout_only();
+                if upd.fit_view {
+                    self.fit_view(false);
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // 0b. Local file import completion (native dialog or browser file picker)
+        let mut imported_file = None;
+        let mut clear_import_file_rx = false;
+        if let Some(rx) = &self.file_import_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    imported_file = Some(res);
+                    clear_import_file_rx = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    clear_import_file_rx = true;
+                }
+            }
+        }
+        if clear_import_file_rx {
+            self.file_import_rx = None;
+        }
+        if let Some(res) = imported_file {
+            match res {
+                Ok(file) => {
+                    let fmt = file
+                        .filename
+                        .rsplit('.')
+                        .next()
+                        .and_then(FileFormat::from_extension)
+                        .unwrap_or_else(|| detect_format_from_text(&file.content));
+                    self.set_document(file.content, fmt, true);
+                    self.active_modal = None;
+                    self.show_toast(format!("Imported {}", file.filename), false);
+                }
+                Err(err) => self.show_toast(err, true),
+            }
+            ctx.request_repaint();
+        }
         // 1. Debounced live reparse trigger
         if let Some(due) = self.pending_reparse_at {
             let now = Instant::now();
@@ -1093,6 +1247,10 @@ impl JsonGraphApp {
                 self.recompute_search_matches(false);
                 return;
             }
+            if self.app_mode == AppMode::Widget {
+                platform::notify_host_escape();
+                return;
+            }
         }
 
         ctx.input_mut(|i| {
@@ -1153,6 +1311,7 @@ impl JsonGraphApp {
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(file) = dropped.first() {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = &file.path {
                 if let Ok(content) = std::fs::read_to_string(path) {
                     let fmt = path
@@ -1171,7 +1330,9 @@ impl JsonGraphApp {
                 } else {
                     self.show_toast("Unable to read dropped file as UTF-8 text", true);
                 }
-            } else if let Some(bytes) = &file.bytes {
+                return;
+            }
+            if let Some(bytes) = &file.bytes {
                 if let Ok(content) = std::str::from_utf8(bytes) {
                     let fmt = detect_format_from_text(content);
                     self.set_document(content.to_string(), fmt, true);
@@ -1181,6 +1342,7 @@ impl JsonGraphApp {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn handle_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
         let Some(out_path) = self.screenshot_path.clone() else {
             return;
@@ -1244,10 +1406,12 @@ impl eframe::App for JsonGraphApp {
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
 
-        top_bar::show(self, ctx, &palette);
+        if self.app_mode == AppMode::Editor {
+            top_bar::show(self, ctx, &palette);
 
-        if !self.editor_collapsed {
-            code_editor::show(self, ctx, &palette);
+            if !self.editor_collapsed {
+                code_editor::show(self, ctx, &palette);
+            }
         }
 
         egui::CentralPanel::default()
@@ -1257,7 +1421,7 @@ impl eframe::App for JsonGraphApp {
                 ViewMode::Tree => tree_view::show(self, ui, &palette),
             });
 
-        if self.editor_collapsed {
+        if self.app_mode == AppMode::Editor && self.editor_collapsed {
             code_editor::show_reopen_tab(self, ctx, &palette);
         }
 
@@ -1298,6 +1462,7 @@ impl eframe::App for JsonGraphApp {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.handle_screenshot_lifecycle(ctx);
     }
 }
