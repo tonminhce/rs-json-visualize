@@ -1,0 +1,1410 @@
+use crate::export::{copy_graph_to_clipboard, save_export_image, ExportConfig};
+use crate::formats::{content_to_value, default_sample_json, value_to_content, FileFormat};
+use crate::graph::{
+    collect_auto_collapse_paths, collect_root_collapse_paths,
+    layout::{compute_layout, LayoutResult},
+    parser::parse_graph,
+    prune_collapsed_paths, GraphData, LayoutDirection, PathSegment,
+};
+use crate::theme::{apply_egui_visuals, ThemePalette};
+use crate::tools::{
+    schema::{default_sample_schema, validate_schema, SchemaError},
+    typegen::{generate_types, TypeLanguage},
+};
+use crate::ui::{code_editor, graph_view, modals, top_bar, tree_view};
+use eframe::egui::{self, Color32, Galley, Pos2, Rect, Vec2};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{
+    mpsc::{self, Receiver},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Graph,
+    Tree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveModal {
+    NodeInspector(usize),
+    Import,
+    Export,
+    Jq,
+    JsonPath,
+    JsonSchema,
+    TypeGen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavDir {
+    Parent,
+    Child,
+    PrevSibling,
+    NextSibling,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchMatch {
+    pub node_id: usize,
+    pub row_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastMessage {
+    pub text: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistorySnapshot {
+    pub text: String,
+    pub format: FileFormat,
+}
+
+#[derive(Clone)]
+pub struct EditorGalleyCache {
+    pub format: FileFormat,
+    pub dark_mode: bool,
+    pub wrap_width_bits: u32,
+    pub galley: Arc<Galley>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TreeRowValueKind {
+    ObjectSummary(usize),
+    ArraySummary(usize),
+    String(String, Option<Color32>),
+    Number(String),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatTreeRow {
+    pub path: String,
+    pub depth: usize,
+    pub key: String,
+    pub is_array_index: bool,
+    pub is_container: bool,
+    pub is_expanded: bool,
+    pub value_kind: TreeRowValueKind,
+}
+
+pub struct ParseJobResult {
+    pub gen_id: u64,
+    pub value_result: Result<Value, String>,
+    pub graph: Option<Arc<GraphData>>,
+    pub collapsed: HashSet<Vec<PathSegment>>,
+    pub layout: Option<Arc<LayoutResult>>,
+    pub auto_collapsed_count: Option<usize>,
+}
+
+pub struct JsonGraphApp {
+    pub text: String,
+    pub format: FileFormat,
+    pub doc_version: u64,
+    pub cached_line_count: usize,
+    pub editor_galley_cache: Option<EditorGalleyCache>,
+
+    pub parsed_value: Option<Value>,
+    pub graph: Arc<GraphData>,
+    pub layout: Arc<LayoutResult>,
+    pub parse_error: Option<String>,
+    pub schema_errors: Vec<SchemaError>,
+    pub active_schema: Option<Value>,
+    pub schema_editor_text: String,
+
+    // Background & debounced parsing pipeline
+    pub pending_reparse_at: Option<Instant>,
+    pub pending_fit_after_reparse: bool,
+    pub parse_gen: u64,
+    pub parse_in_flight: bool,
+    pub parse_rx: Option<Receiver<ParseJobResult>>,
+
+    pub dark_mode: bool,
+    pub last_applied_dark: Option<bool>,
+    pub live_transform: bool,
+    pub zoom_on_scroll: bool,
+    pub rulers_enabled: bool,
+    pub show_minimap: bool,
+    pub partial_render_enabled: bool,
+    /// `0` means Unlimited (never auto-collapse).
+    pub auto_collapse_threshold: usize,
+    pub view_mode: ViewMode,
+    pub direction: LayoutDirection,
+    pub editor_collapsed: bool,
+    pub is_fullscreen: bool,
+    pub preferences_open: bool,
+
+    pub collapsed_paths: HashSet<Vec<PathSegment>>,
+
+    // Camera state in graph world coordinates
+    pub pan: Vec2,
+    pub zoom: f32,
+    pub target_pan: Vec2,
+    pub target_zoom: f32,
+    pub camera_animating: bool,
+    pub needs_fit_on_next_rect: bool,
+    pub last_canvas_rect: Option<Rect>,
+    pub pending_pin_collapse: Option<(Vec<PathSegment>, Pos2)>,
+    pub selected_node_id: Option<usize>,
+
+    // Reusable per-frame frustum culling buffers (zero heap churn)
+    pub cull_nodes_buf: Vec<usize>,
+    pub cull_edges_buf: Vec<usize>,
+    pub cull_node_seen: Vec<u32>,
+    pub cull_edge_seen: Vec<u32>,
+    pub cull_stamp: u32,
+
+    // Search
+    pub search_open: bool,
+    pub search_focus_requested: bool,
+    pub search_query: String,
+    pub search_matches: Vec<SearchMatch>,
+    pub search_matched_rows: HashSet<(usize, usize)>,
+    pub search_active_idx: usize,
+
+    // Undo / Redo (memory-bounded)
+    pub undo_stack: Vec<HistorySnapshot>,
+    pub redo_stack: Vec<HistorySnapshot>,
+    pub last_edit_snapshot_at: Instant,
+
+    // Modals & Tool States
+    pub active_modal: Option<ActiveModal>,
+    pub node_edit_active: bool,
+    pub node_edit_buffer: String,
+    pub node_edit_error: Option<String>,
+
+    pub import_url: String,
+    pub import_fetching: bool,
+    pub import_rx: Option<Receiver<Result<(String, Option<FileFormat>), String>>>,
+
+    pub export_config: ExportConfig,
+    pub export_in_flight: bool,
+    pub export_rx: Option<Receiver<Result<String, String>>>,
+
+    pub jq_query: String,
+    pub jq_preview: Result<String, String>,
+
+    pub jsonpath_query: String,
+    pub jsonpath_preview: Result<String, String>,
+
+    pub typegen_lang: TypeLanguage,
+    pub typegen_output: String,
+
+    // Virtualized Tree view state
+    pub tree_expanded_paths: HashSet<String>,
+    pub tree_rows: Vec<FlatTreeRow>,
+    pub tree_dirty: bool,
+    pub tree_initialized: bool,
+
+    // Toasts
+    pub toast: Option<ToastMessage>,
+
+    // Automated screenshot capture (`--screenshot <file.png>`)
+    pub screenshot_path: Option<PathBuf>,
+    pub frame_count: u64,
+    pub screenshot_requested: bool,
+    pub screenshot_saved: bool,
+}
+
+impl JsonGraphApp {
+    pub fn new(screenshot_path: Option<PathBuf>) -> Self {
+        let initial_text = default_sample_json();
+        let initial_lines = count_lines(&initial_text);
+        let initial_value = content_to_value(&initial_text, FileFormat::Json).ok();
+        let initial_graph = Arc::new(
+            initial_value
+                .as_ref()
+                .map(parse_graph)
+                .unwrap_or_default(),
+        );
+        let collapsed = HashSet::new();
+        let layout = Arc::new(compute_layout(
+            &initial_graph,
+            &collapsed,
+            LayoutDirection::Right,
+        ));
+
+        Self {
+            text: initial_text,
+            format: FileFormat::Json,
+            doc_version: 1,
+            cached_line_count: initial_lines,
+            editor_galley_cache: None,
+            parsed_value: initial_value,
+            graph: initial_graph,
+            layout,
+            parse_error: None,
+            schema_errors: Vec::new(),
+            active_schema: None,
+            schema_editor_text: default_sample_schema(),
+            pending_reparse_at: None,
+            pending_fit_after_reparse: false,
+            parse_gen: 1,
+            parse_in_flight: false,
+            parse_rx: None,
+            dark_mode: true,
+            last_applied_dark: None,
+            live_transform: true,
+            zoom_on_scroll: false,
+            rulers_enabled: true,
+            show_minimap: true,
+            partial_render_enabled: true,
+            auto_collapse_threshold: 1500,
+            view_mode: ViewMode::Graph,
+            direction: LayoutDirection::Right,
+            editor_collapsed: false,
+            is_fullscreen: false,
+            preferences_open: false,
+            collapsed_paths: collapsed,
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+            target_pan: Vec2::ZERO,
+            target_zoom: 1.0,
+            camera_animating: false,
+            needs_fit_on_next_rect: true,
+            last_canvas_rect: None,
+            pending_pin_collapse: None,
+            selected_node_id: Some(1),
+            cull_nodes_buf: Vec::new(),
+            cull_edges_buf: Vec::new(),
+            cull_node_seen: Vec::new(),
+            cull_edge_seen: Vec::new(),
+            cull_stamp: 0,
+            search_open: false,
+            search_focus_requested: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_matched_rows: HashSet::new(),
+            search_active_idx: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit_snapshot_at: Instant::now(),
+            active_modal: None,
+            node_edit_active: false,
+            node_edit_buffer: String::new(),
+            node_edit_error: None,
+            import_url: String::new(),
+            import_fetching: false,
+            import_rx: None,
+            export_config: ExportConfig::default(),
+            export_in_flight: false,
+            export_rx: None,
+            jq_query: ".catalog | map({name, calories: .metrics.calories})".to_string(),
+            jq_preview: Ok(String::new()),
+            jsonpath_query: "$.catalog[*].name".to_string(),
+            jsonpath_preview: Ok(String::new()),
+            typegen_lang: TypeLanguage::TypeScript,
+            typegen_output: String::new(),
+            tree_expanded_paths: HashSet::new(),
+            tree_rows: Vec::new(),
+            tree_dirty: true,
+            tree_initialized: false,
+            toast: None,
+            screenshot_path,
+            frame_count: 0,
+            screenshot_requested: false,
+            screenshot_saved: false,
+        }
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        ThemePalette::from_dark(self.dark_mode)
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastMessage {
+            text: text.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(3),
+        });
+    }
+
+    pub fn on_text_edited(&mut self) {
+        self.doc_version = self.doc_version.wrapping_add(1);
+        self.cached_line_count = count_lines(&self.text);
+        self.editor_galley_cache = None;
+    }
+
+    pub fn schedule_live_reparse(&mut self) {
+        if !self.live_transform {
+            return;
+        }
+        let delay_ms = if self.text.len() > 64_000 { 260 } else { 110 };
+        self.pending_reparse_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+        self.pending_fit_after_reparse = false;
+    }
+
+    pub fn push_undo_snapshot(&mut self, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_edit_snapshot_at) < Duration::from_millis(600) {
+            return;
+        }
+        let same_as_top = self
+            .undo_stack
+            .last()
+            .map(|s| s.text == self.text && s.format == self.format)
+            .unwrap_or(false);
+        if !same_as_top {
+            self.undo_stack.push(HistorySnapshot {
+                text: self.text.clone(),
+                format: self.format,
+            });
+            const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
+            let mut total_bytes: usize = self.undo_stack.iter().map(|s| s.text.len()).sum();
+            while (self.undo_stack.len() > 60 || total_bytes > MAX_UNDO_BYTES)
+                && self.undo_stack.len() > 3
+            {
+                let removed = self.undo_stack.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.text.len());
+            }
+            self.redo_stack.clear();
+            self.last_edit_snapshot_at = now;
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(HistorySnapshot {
+                text: self.text.clone(),
+                format: self.format,
+            });
+            self.text = prev.text;
+            self.format = prev.format;
+            self.on_text_edited();
+            self.reparse_and_relayout(true);
+            self.show_toast("Undid last change", false);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(HistorySnapshot {
+                text: self.text.clone(),
+                format: self.format,
+            });
+            self.text = next.text;
+            self.format = next.format;
+            self.on_text_edited();
+            self.reparse_and_relayout(true);
+            self.show_toast("Redid change", false);
+        }
+    }
+
+    pub fn set_document(&mut self, new_text: String, new_format: FileFormat, push_undo: bool) {
+        if push_undo {
+            self.push_undo_snapshot(true);
+        }
+        self.text = new_text;
+        self.format = new_format;
+        self.tree_initialized = false;
+        self.on_text_edited();
+        self.reparse_and_relayout(true);
+    }
+
+    pub fn convert_format(&mut self, target: FileFormat) {
+        if target == self.format {
+            return;
+        }
+        match content_to_value(&self.text, self.format) {
+            Ok(val) => match value_to_content(&val, target, true) {
+                Ok(converted) => {
+                    self.push_undo_snapshot(true);
+                    self.format = target;
+                    self.text = converted;
+                    self.on_text_edited();
+                    self.reparse_and_relayout(false);
+                    self.show_toast(format!("Converted to {}", target.label()), false);
+                }
+                Err(err) => {
+                    self.show_toast(format!("Conversion failed: {err}"), true);
+                }
+            },
+            Err(err) => {
+                self.show_toast(
+                    format!("Cannot convert invalid {}: {err}", self.format.label()),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn format_document(&mut self, pretty: bool) {
+        match content_to_value(&self.text, self.format) {
+            Ok(val) => match value_to_content(&val, self.format, pretty) {
+                Ok(formatted) => {
+                    self.push_undo_snapshot(true);
+                    self.text = formatted;
+                    self.on_text_edited();
+                    self.reparse_and_relayout(false);
+                    self.show_toast(
+                        if pretty {
+                            "Formatted document"
+                        } else {
+                            "Minified document"
+                        },
+                        false,
+                    );
+                }
+                Err(e) => self.show_toast(format!("Format error: {e}"), true),
+            },
+            Err(e) => self.show_toast(format!("Cannot format invalid data: {e}"), true),
+        }
+    }
+
+    /// Triggers either an immediate parse (for small docs) or a non-blocking background worker parse (for larger docs).
+    pub fn reparse_and_relayout(&mut self, fit_view: bool) {
+        self.pending_reparse_at = None;
+        self.parse_gen = self.parse_gen.wrapping_add(1);
+        let gen_id = self.parse_gen;
+
+        if self.text.len() <= 24_576 {
+            let result = run_parse_job(
+                gen_id,
+                &self.text,
+                self.format,
+                &self.collapsed_paths,
+                self.direction,
+                self.partial_render_enabled,
+                self.auto_collapse_threshold,
+            );
+            self.apply_parse_job_result(result, fit_view);
+            return;
+        }
+
+        let text = self.text.clone();
+        let format = self.format;
+        let collapsed = self.collapsed_paths.clone();
+        let direction = self.direction;
+        let partial = self.partial_render_enabled;
+        let threshold = self.auto_collapse_threshold;
+        self.pending_fit_after_reparse = fit_view;
+        self.parse_in_flight = true;
+
+        let (tx, rx) = mpsc::channel();
+        self.parse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = run_parse_job(
+                gen_id,
+                &text,
+                format,
+                &collapsed,
+                direction,
+                partial,
+                threshold,
+            );
+            let _ = tx.send(res);
+        });
+    }
+
+    fn apply_parse_job_result(&mut self, res: ParseJobResult, fit_view: bool) {
+        if res.gen_id != self.parse_gen {
+            return;
+        }
+        self.parse_in_flight = false;
+        match res.value_result {
+            Ok(val) => {
+                self.parse_error = None;
+                self.validate_against_schema(&val);
+                self.collapsed_paths = res.collapsed;
+                if let Some(g) = res.graph {
+                    self.graph = g;
+                }
+                if let Some(l) = res.layout {
+                    self.layout = l;
+                }
+                self.parsed_value = Some(val);
+                self.tree_dirty = true;
+                self.recompute_search_matches(false);
+                if let Some(cnt) = res.auto_collapsed_count {
+                    self.show_toast(
+                        format!(
+                            "Auto-collapsed large graph ({cnt} nodes) — click + or Expand All anytime."
+                        ),
+                        false,
+                    );
+                }
+                if fit_view {
+                    self.needs_fit_on_next_rect = true;
+                }
+            }
+            Err(err) => {
+                self.parse_error = Some(err);
+                self.schema_errors.clear();
+            }
+        }
+    }
+
+    pub fn validate_against_schema(&mut self, val: &Value) {
+        if let Some(schema) = &self.active_schema {
+            self.schema_errors = validate_schema(val, schema);
+        } else {
+            self.schema_errors.clear();
+        }
+    }
+
+    pub fn relayout_only(&mut self) {
+        self.layout = Arc::new(compute_layout(
+            &self.graph,
+            &self.collapsed_paths,
+            self.direction,
+        ));
+        self.recompute_search_matches(false);
+    }
+
+    pub fn toggle_collapse_path(&mut self, path: Vec<PathSegment>, button_screen_pos: Option<Pos2>) {
+        if self.collapsed_paths.contains(&path) {
+            self.collapsed_paths.remove(&path);
+        } else {
+            self.collapsed_paths.insert(path.clone());
+        }
+        if let Some(pos) = button_screen_pos {
+            self.pending_pin_collapse = Some((path, pos));
+        }
+        self.relayout_only();
+    }
+
+    pub fn collapse_all(&mut self) {
+        if let Some(val) = &self.parsed_value {
+            let paths = collect_root_collapse_paths(val);
+            self.collapsed_paths = paths.into_iter().collect();
+            self.relayout_only();
+            self.fit_view(true);
+        }
+    }
+
+    pub fn expand_all(&mut self) {
+        self.collapsed_paths.clear();
+        self.relayout_only();
+        self.fit_view(true);
+    }
+
+    pub fn rotate_direction(&mut self) {
+        self.direction = self.direction.next();
+        self.relayout_only();
+        self.fit_view(true);
+        self.show_toast(format!("Layout direction: {}", self.direction.label()), false);
+    }
+
+    /// Dynamic minimum zoom scaled to graph bounds so huge graphs can always zoom all the way out (#202, #412).
+    pub fn min_zoom(&self) -> f32 {
+        let Some(canvas) = self.last_canvas_rect else {
+            return 0.02;
+        };
+        if !self.layout.bounds.is_positive() {
+            return 0.02;
+        }
+        let zx = (canvas.width() * 0.86) / self.layout.bounds.width().max(1.0);
+        let zy = (canvas.height() * 0.86) / self.layout.bounds.height().max(1.0);
+        let fit = zx.min(zy);
+        (fit * 0.45).min(0.08).max(0.004)
+    }
+
+    pub fn current_viewport_world(&self) -> Option<Rect> {
+        let canvas = self.last_canvas_rect?;
+        if canvas.width() <= 10.0 || canvas.height() <= 10.0 {
+            return None;
+        }
+        let half = (canvas.size() * 0.5) / self.zoom;
+        let c = self.pan.to_pos2();
+        Some(Rect::from_center_size(c, half * 2.0))
+    }
+
+    pub fn fit_view(&mut self, animate: bool) {
+        let Some(canvas) = self.last_canvas_rect else {
+            self.needs_fit_on_next_rect = true;
+            return;
+        };
+        if canvas.width() <= 10.0 || canvas.height() <= 10.0 {
+            self.needs_fit_on_next_rect = true;
+            return;
+        }
+        if !self.layout.bounds.is_positive() && self.layout.visible_nodes.is_empty() {
+            return;
+        }
+
+        let bounds = self.layout.bounds;
+        let pad_factor = 0.86_f32;
+        let zx = (canvas.width() * pad_factor) / bounds.width().max(1.0);
+        let zy = (canvas.height() * pad_factor) / bounds.height().max(1.0);
+        let min_z = self.min_zoom();
+        let new_zoom = zx.min(zy).clamp(min_z, 1.35);
+        let new_pan = bounds.center().to_vec2();
+
+        if animate && self.screenshot_path.is_none() {
+            self.target_zoom = new_zoom;
+            self.target_pan = new_pan;
+            self.camera_animating = true;
+        } else {
+            self.zoom = new_zoom;
+            self.pan = new_pan;
+            self.target_zoom = new_zoom;
+            self.target_pan = new_pan;
+            self.camera_animating = false;
+        }
+        self.needs_fit_on_next_rect = false;
+    }
+
+    pub fn focus_node(&mut self, node_id: usize, target_zoom_opt: Option<f32>, animate: bool) {
+        self.focus_node_row(node_id, None, target_zoom_opt, animate);
+    }
+
+    /// Focuses precisely on a node (or a specific row inside a tall node) and fits wide nodes cleanly (#249).
+    pub fn focus_node_row(
+        &mut self,
+        node_id: usize,
+        row_idx: Option<usize>,
+        target_zoom_opt: Option<f32>,
+        animate: bool,
+    ) {
+        let Some(rect) = self.layout.rect_of(node_id) else {
+            return;
+        };
+        self.selected_node_id = Some(node_id);
+
+        let canvas_w = self
+            .last_canvas_rect
+            .map(|c| c.width())
+            .unwrap_or(800.0)
+            .max(200.0);
+        let fit_node_zoom = ((canvas_w * 0.82) / rect.width().max(1.0)).clamp(0.45, 1.15);
+        let min_z = self.min_zoom();
+        let zoom = target_zoom_opt
+            .map(|z| z.min(fit_node_zoom.max(0.6)))
+            .unwrap_or_else(|| self.zoom.max(0.75).min(fit_node_zoom))
+            .clamp(min_z, 3.0);
+
+        let target_y = if let Some(ri) = row_idx {
+            (rect.min.y + (ri as f32 + 0.5) * crate::graph::parser::ROW_HEIGHT)
+                .clamp(rect.min.y, rect.max.y)
+        } else {
+            rect.center().y
+        };
+        let target_pt = Vec2::new(rect.center().x, target_y);
+
+        if animate && self.screenshot_path.is_none() {
+            self.target_pan = target_pt;
+            self.target_zoom = zoom;
+            self.camera_animating = true;
+        } else {
+            self.pan = target_pt;
+            self.zoom = zoom;
+            self.target_pan = target_pt;
+            self.target_zoom = zoom;
+            self.camera_animating = false;
+        }
+    }
+
+    pub fn focus_root_node(&mut self) {
+        if let Some(root_id) = self.layout.root_id {
+            self.focus_node(root_id, Some(1.0), true);
+        }
+    }
+
+    pub fn adjust_zoom_factor(&mut self, factor: f32) {
+        let min_z = self.min_zoom();
+        self.target_zoom = (self.target_zoom * factor).clamp(min_z, 4.0);
+        self.camera_animating = true;
+    }
+
+    pub fn navigate_graph(&mut self, dir: NavDir) {
+        let current_id = self
+            .selected_node_id
+            .filter(|&id| self.layout.rect_of(id).is_some())
+            .or(self.layout.root_id);
+        let Some(nid) = current_id else {
+            return;
+        };
+
+        let next_id = match dir {
+            NavDir::Parent => self
+                .graph
+                .node(nid)
+                .and_then(|n| n.parent_id)
+                .filter(|&pid| self.layout.rect_of(pid).is_some()),
+            NavDir::Child => self.layout.children_of(nid).first().copied(),
+            NavDir::PrevSibling | NavDir::NextSibling => {
+                if let Some(pid) = self.graph.node(nid).and_then(|n| n.parent_id) {
+                    let sibs = self.layout.children_of(pid);
+                    if let Some(pos) = sibs.iter().position(|&id| id == nid) {
+                        if dir == NavDir::PrevSibling {
+                            sibs.get(pos.saturating_sub(1)).copied()
+                        } else {
+                            sibs.get((pos + 1).min(sibs.len().saturating_sub(1))).copied()
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(target) = next_id {
+            self.focus_node(target, None, true);
+        }
+    }
+
+    pub fn recompute_search_matches(&mut self, focus_current: bool) {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.search_matches.clear();
+        self.search_matched_rows.clear();
+        if q.is_empty() {
+            self.search_active_idx = 0;
+            return;
+        }
+
+        for &nid in &self.layout.visible_nodes {
+            let Some(node) = self.graph.node(nid) else {
+                continue;
+            };
+            for (r_idx, row) in node.rows.iter().enumerate() {
+                let matched = match &row.key {
+                    Some(k) => {
+                        k.to_ascii_lowercase().contains(&q)
+                            || row.display_value.to_ascii_lowercase().contains(&q)
+                    }
+                    None => row.display_value.to_ascii_lowercase().contains(&q),
+                };
+                if matched {
+                    self.search_matches.push(SearchMatch {
+                        node_id: nid,
+                        row_idx: r_idx,
+                    });
+                    self.search_matched_rows.insert((nid, r_idx));
+                }
+            }
+        }
+
+        if self.search_active_idx >= self.search_matches.len() {
+            self.search_active_idx = 0;
+        }
+        if focus_current {
+            if let Some(m) = self.search_matches.get(self.search_active_idx).cloned() {
+                self.focus_node_row(m.node_id, Some(m.row_idx), Some(1.0), true);
+            }
+        }
+    }
+
+    pub fn search_next(&mut self) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.search_active_idx = (self.search_active_idx + 1) % self.search_matches.len();
+        let m = self.search_matches[self.search_active_idx].clone();
+        self.focus_node_row(m.node_id, Some(m.row_idx), Some(1.0), true);
+    }
+
+    pub fn search_prev(&mut self) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_active_idx = (self.search_active_idx + len - 1) % len;
+        let m = self.search_matches[self.search_active_idx].clone();
+        self.focus_node_row(m.node_id, Some(m.row_idx), Some(1.0), true);
+    }
+
+    pub fn refresh_tool_previews(&mut self) {
+        if let Some(val) = &self.parsed_value {
+            match self.active_modal {
+                Some(ActiveModal::Jq) => {
+                    self.jq_preview = crate::tools::jq::run_jq(&self.jq_query, val)
+                        .and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()));
+                }
+                Some(ActiveModal::JsonPath) => {
+                    self.jsonpath_preview =
+                        crate::tools::jsonpath::run_jsonpath(&self.jsonpath_query, val).and_then(
+                            |v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()),
+                        );
+                }
+                Some(ActiveModal::TypeGen) => {
+                    self.typegen_output = generate_types(val, self.typegen_lang);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn start_fetch_url(&mut self, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let final_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed
+        } else {
+            format!("https://{trimmed}")
+        };
+        let (tx, rx) = mpsc::channel();
+        self.import_fetching = true;
+        self.import_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .provider(ureq::tls::TlsProvider::NativeTls)
+                        .build(),
+                )
+                .build()
+                .new_agent();
+            let res = agent
+                .get(&final_url)
+                .call()
+                .map_err(|e| format!("Network request failed: {e}"))
+                .and_then(|mut resp| {
+                    resp.body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("Failed reading response body: {e}"))
+                })
+                .map(|body| {
+                    let ext_fmt = final_url
+                        .split('?')
+                        .next()
+                        .and_then(|u| u.rsplit('.').next())
+                        .and_then(FileFormat::from_extension);
+                    (body, ext_fmt)
+                });
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn start_export_save(&mut self, path: PathBuf, palette: ThemePalette) {
+        let config = self.export_config.clone();
+        let graph = Arc::clone(&self.graph);
+        let layout = Arc::clone(&self.layout);
+        let collapsed = self.collapsed_paths.clone();
+        let viewport_world = self.current_viewport_world();
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.export_in_flight = true;
+        self.export_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = save_export_image(
+                &path,
+                &config,
+                &graph,
+                &layout,
+                &collapsed,
+                &palette,
+                viewport_world,
+            )
+            .map(|_| format!("Exported {display_name}"));
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn start_export_clipboard(&mut self, palette: ThemePalette) {
+        let config = self.export_config.clone();
+        let graph = Arc::clone(&self.graph);
+        let layout = Arc::clone(&self.layout);
+        let collapsed = self.collapsed_paths.clone();
+        let viewport_world = self.current_viewport_world();
+
+        let (tx, rx) = mpsc::channel();
+        self.export_in_flight = true;
+        self.export_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = copy_graph_to_clipboard(
+                &config,
+                &graph,
+                &layout,
+                &collapsed,
+                &palette,
+                viewport_world,
+            )
+            .map(|_| "Copied graph image to clipboard".to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // 1. Debounced live reparse trigger
+        if let Some(due) = self.pending_reparse_at {
+            let now = Instant::now();
+            if now >= due {
+                let fit = self.pending_fit_after_reparse;
+                self.reparse_and_relayout(fit);
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+
+        // 2. Background parse/layout worker completion
+        let mut clear_parse_rx = false;
+        let mut received_parse = None;
+        if let Some(rx) = &self.parse_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    received_parse = Some(res);
+                    clear_parse_rx = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    clear_parse_rx = true;
+                    self.parse_in_flight = false;
+                }
+            }
+        }
+        if clear_parse_rx {
+            self.parse_rx = None;
+        }
+        if let Some(res) = received_parse {
+            let fit = self.pending_fit_after_reparse;
+            self.apply_parse_job_result(res, fit);
+            ctx.request_repaint();
+        }
+
+        // 3. URL fetch completion
+        if let Some(rx) = &self.import_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.import_fetching = false;
+                self.import_rx = None;
+                match result {
+                    Ok((body, fmt_hint)) => {
+                        let fmt = fmt_hint.unwrap_or_else(|| detect_format_from_text(&body));
+                        let normalized = if fmt == FileFormat::Json && body.len() <= 200_000 {
+                            if let Ok(v) = content_to_value(&body, FileFormat::Json) {
+                                serde_json::to_string_pretty(&v).unwrap_or(body)
+                            } else {
+                                body
+                            }
+                        } else {
+                            body
+                        };
+                        self.set_document(normalized, fmt, true);
+                        self.active_modal = None;
+                        self.show_toast("Imported data from URL", false);
+                    }
+                    Err(err) => {
+                        self.show_toast(err, true);
+                    }
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        // 4. Export thread completion
+        let mut clear_export_rx = false;
+        let mut export_msg = None;
+        if let Some(rx) = &self.export_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    export_msg = Some(res);
+                    clear_export_rx = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    clear_export_rx = true;
+                    self.export_in_flight = false;
+                }
+            }
+        }
+        if clear_export_rx {
+            self.export_rx = None;
+        }
+        if let Some(res) = export_msg {
+            self.export_in_flight = false;
+            match res {
+                Ok(msg) => {
+                    self.show_toast(msg, false);
+                    if self.active_modal == Some(ActiveModal::Export) {
+                        self.active_modal = None;
+                    }
+                }
+                Err(err) => self.show_toast(err, true),
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn update_value_at_path(&mut self, path: &[PathSegment], new_val: Value) -> Result<(), String> {
+        let mut root = self
+            .parsed_value
+            .clone()
+            .ok_or("No valid document loaded")?;
+        set_value_at_path(&mut root, path, new_val)?;
+        let serialized = value_to_content(&root, self.format, true)?;
+        self.set_document(serialized, self.format, false);
+        Ok(())
+    }
+
+    pub fn get_value_at_path(&self, path: &[PathSegment]) -> Option<Value> {
+        let mut cur = self.parsed_value.as_ref()?;
+        for seg in path {
+            match (cur, seg) {
+                (Value::Object(m), PathSegment::Key(k)) => cur = m.get(k)?,
+                (Value::Array(a), PathSegment::Index(i)) => cur = a.get(*i)?,
+                _ => return None,
+            }
+        }
+        Some(cur.clone())
+    }
+
+    pub fn open_node_modal(&mut self, node_id: usize) {
+        self.selected_node_id = Some(node_id);
+        self.node_edit_active = false;
+        self.node_edit_error = None;
+        if let Some(node) = self.graph.node(node_id) {
+            let preview = if let Some(v) = self.get_value_at_path(&node.path) {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            } else {
+                "{}".to_string()
+            };
+            self.node_edit_buffer = preview;
+        }
+        self.active_modal = Some(ActiveModal::NodeInspector(node_id));
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.active_modal.is_some() {
+                self.active_modal = None;
+                return;
+            }
+            if self.preferences_open {
+                self.preferences_open = false;
+                return;
+            }
+            if self.search_open {
+                self.search_open = false;
+                self.search_query.clear();
+                self.recompute_search_matches(false);
+                return;
+            }
+        }
+
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) {
+                self.search_open = true;
+                self.search_focus_requested = true;
+            }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
+                self.active_modal = Some(ActiveModal::Export);
+            }
+            if i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::D,
+            ) {
+                self.rotate_direction();
+            }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+            {
+                self.adjust_zoom_factor(1.25);
+            }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus) {
+                self.adjust_zoom_factor(0.8);
+            }
+            if !wants_kb {
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Num1) {
+                    self.focus_root_node();
+                }
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Num2) {
+                    self.fit_view(true);
+                }
+                if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+                    self.undo();
+                }
+                if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y) {
+                    self.redo();
+                }
+                // Keyboard graph traversal (#69) when editor / modal input isn't focused
+                if self.active_modal.is_none() && self.view_mode == ViewMode::Graph {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::B)
+                    {
+                        self.navigate_graph(NavDir::Parent);
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::F)
+                    {
+                        self.navigate_graph(NavDir::Child);
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        self.navigate_graph(NavDir::PrevSibling);
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        self.navigate_graph(NavDir::NextSibling);
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped.first() {
+            if let Some(path) = &file.path {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    let fmt = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(FileFormat::from_extension)
+                        .unwrap_or_else(|| detect_format_from_text(&content));
+                    self.set_document(content, fmt, true);
+                    self.show_toast(
+                        format!(
+                            "Loaded {}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+                        ),
+                        false,
+                    );
+                } else {
+                    self.show_toast("Unable to read dropped file as UTF-8 text", true);
+                }
+            } else if let Some(bytes) = &file.bytes {
+                if let Ok(content) = std::str::from_utf8(bytes) {
+                    let fmt = detect_format_from_text(content);
+                    self.set_document(content.to_string(), fmt, true);
+                    self.show_toast("Loaded dropped file", false);
+                }
+            }
+        }
+    }
+
+    fn handle_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
+        let Some(out_path) = self.screenshot_path.clone() else {
+            return;
+        };
+
+        ctx.request_repaint();
+
+        let captured = ctx.input(|i| {
+            for ev in &i.raw.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    return Some(image.clone());
+                }
+            }
+            None
+        });
+
+        if let Some(img) = captured {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(err) = image::save_buffer(
+                &out_path,
+                img.as_raw(),
+                img.width() as u32,
+                img.height() as u32,
+                image::ColorType::Rgba8,
+            ) {
+                eprintln!("Failed to save screenshot: {err}");
+            }
+            self.screenshot_saved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if self.frame_count == 120 || (self.frame_count == 180 && !self.screenshot_saved) {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        } else if self.frame_count >= 280 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for JsonGraphApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_count += 1;
+
+        if self.last_applied_dark != Some(self.dark_mode) {
+            let palette = self.palette();
+            apply_egui_visuals(ctx, self.dark_mode, &palette);
+            self.last_applied_dark = Some(self.dark_mode);
+            self.editor_galley_cache = None;
+            self.tree_dirty = true;
+        }
+
+        let palette = self.palette();
+
+        self.poll_background_tasks(ctx);
+        self.handle_dropped_files(ctx);
+        self.handle_shortcuts(ctx);
+
+        top_bar::show(self, ctx, &palette);
+
+        if !self.editor_collapsed {
+            code_editor::show(self, ctx, &palette);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.grid_bg))
+            .show(ctx, |ui| match self.view_mode {
+                ViewMode::Graph => graph_view::show(self, ui, &palette),
+                ViewMode::Tree => tree_view::show(self, ui, &palette),
+            });
+
+        if self.editor_collapsed {
+            code_editor::show_reopen_tab(self, ctx, &palette);
+        }
+
+        modals::show(self, ctx, &palette);
+
+        if let Some(toast) = &self.toast {
+            if Instant::now() < toast.expires_at {
+                let bg = if toast.is_error {
+                    Color32::from_rgb(185, 28, 28)
+                } else if self.dark_mode {
+                    Color32::from_rgb(38, 42, 48)
+                } else {
+                    Color32::from_rgb(30, 41, 59)
+                };
+                egui::Area::new(egui::Id::new("toast_overlay"))
+                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 35),
+                            ))
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&toast.text)
+                                        .color(Color32::WHITE)
+                                        .size(12.5),
+                                );
+                            });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                self.toast = None;
+            }
+        }
+
+        self.handle_screenshot_lifecycle(ctx);
+    }
+}
+
+fn run_parse_job(
+    gen_id: u64,
+    text: &str,
+    format: FileFormat,
+    existing_collapsed: &HashSet<Vec<PathSegment>>,
+    direction: LayoutDirection,
+    partial_render_enabled: bool,
+    auto_collapse_threshold: usize,
+) -> ParseJobResult {
+    match content_to_value(text, format) {
+        Ok(val) => {
+            let mut collapsed = existing_collapsed.clone();
+            prune_collapsed_paths(&val, &mut collapsed);
+            let graph = parse_graph(&val);
+            let total_nodes = graph.nodes.len();
+
+            let mut auto_collapsed_count = None;
+            if partial_render_enabled
+                && auto_collapse_threshold > 0
+                && total_nodes > auto_collapse_threshold
+                && collapsed.is_empty()
+            {
+                let collapse_depth = if total_nodes > 4000 { 1 } else { 2 };
+                let auto_set = collect_auto_collapse_paths(&graph, collapse_depth);
+                if !auto_set.is_empty() {
+                    collapsed = auto_set;
+                    auto_collapsed_count = Some(total_nodes);
+                }
+            }
+
+            let layout = compute_layout(&graph, &collapsed, direction);
+            ParseJobResult {
+                gen_id,
+                value_result: Ok(val),
+                graph: Some(Arc::new(graph)),
+                collapsed,
+                layout: Some(Arc::new(layout)),
+                auto_collapsed_count,
+            }
+        }
+        Err(err) => ParseJobResult {
+            gen_id,
+            value_result: Err(err),
+            graph: None,
+            collapsed: existing_collapsed.clone(),
+            layout: None,
+            auto_collapsed_count: None,
+        },
+    }
+}
+
+#[inline]
+fn count_lines(text: &str) -> usize {
+    if text.is_empty() {
+        1
+    } else {
+        text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
+    }
+}
+
+pub fn detect_format_from_text(text: &str) -> FileFormat {
+    let t = text.trim_start();
+    if t.starts_with('{') || t.starts_with('[') {
+        FileFormat::Json
+    } else if t.starts_with('<') {
+        FileFormat::Xml
+    } else if t.lines().next().map(|l| l.contains(',')).unwrap_or(false) && !t.contains(':') {
+        FileFormat::Csv
+    } else {
+        FileFormat::Yaml
+    }
+}
+
+fn set_value_at_path(root: &mut Value, path: &[PathSegment], new_val: Value) -> Result<(), String> {
+    if path.is_empty() {
+        *root = new_val;
+        return Ok(());
+    }
+    let mut cur = root;
+    for seg in &path[..path.len() - 1] {
+        match (cur, seg) {
+            (Value::Object(map), PathSegment::Key(k)) => {
+                cur = map.get_mut(k).ok_or_else(|| format!("Key `{k}` not found"))?;
+            }
+            (Value::Array(arr), PathSegment::Index(i)) => {
+                cur = arr.get_mut(*i).ok_or_else(|| format!("Index {i} out of bounds"))?;
+            }
+            _ => return Err("Path segment mismatch".to_string()),
+        }
+    }
+    match (cur, &path[path.len() - 1]) {
+        (Value::Object(map), PathSegment::Key(k)) => {
+            map.insert(k.clone(), new_val);
+            Ok(())
+        }
+        (Value::Array(arr), PathSegment::Index(i)) => {
+            if *i < arr.len() {
+                arr[*i] = new_val;
+                Ok(())
+            } else {
+                Err("Array index out of bounds".to_string())
+            }
+        }
+        _ => Err("Target parent container mismatch".to_string()),
+    }
+}

@@ -1,0 +1,8 @@
+/target
+/shots
+*.png
+*.jpg
+*.jpeg
+*.log
+.DS_Store
+Thumbs.db
