@@ -41,7 +41,7 @@ function mountToggleAndOverlay(rawJson) {
   const toggleRoot = document.createElement("div");
   toggleRoot.id = "rs-json-toggle";
   toggleRoot.innerHTML = [
-    '<div class="rs-json-segmented" role="group" aria-label="JSON view mode">',
+    '<div class="rs-json-segmented" role="group" aria-label="RS JSON Visualize view mode">',
     '  <button class="rs-json-toggle-btn is-active" type="button" data-mode="raw" aria-pressed="true">Raw</button>',
     '  <button class="rs-json-toggle-btn" type="button" data-mode="graph" aria-pressed="false">Graph</button>',
     "</div>",
@@ -60,8 +60,9 @@ function mountToggleAndOverlay(rawJson) {
 
   let iframe = null;
   let viewerReady = false;
+  let payloadSent = false;
 
-  const sendPayload = () => {
+  const sendPayload = (fitView) => {
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage(
       {
@@ -69,7 +70,7 @@ function mountToggleAndOverlay(rawJson) {
         json: rawJson,
         format: "json",
         theme: detectTheme(),
-        fitView: true,
+        fitView,
       },
       "*"
     );
@@ -77,22 +78,28 @@ function mountToggleAndOverlay(rawJson) {
 
   const ensureIframeMounted = () => {
     if (iframe) {
-      if (viewerReady) sendPayload();
+      // WASM instance stays warm across Raw <-> Graph toggles.
+      if (viewerReady) {
+        if (!payloadSent) {
+          payloadSent = true;
+          sendPayload(true);
+        } else {
+          sendPayload(false);
+        }
+        try {
+          iframe.contentWindow.focus();
+        } catch (_) {
+          // Cross-origin frame focus ignored safely.
+        }
+      }
       return;
     }
     iframe = document.createElement("iframe");
     iframe.id = "rs-json-viewer-frame";
+    iframe.title = "RS JSON Visualize Graph Viewer";
     iframe.src = chrome.runtime.getURL("viewer.html");
     iframe.allow = "clipboard-write";
     overlay.appendChild(iframe);
-  };
-
-  const unmountIframe = () => {
-    if (iframe) {
-      iframe.remove();
-      iframe = null;
-      viewerReady = false;
-    }
   };
 
   const setMode = (mode) => {
@@ -107,8 +114,6 @@ function mountToggleAndOverlay(rawJson) {
       window.requestAnimationFrame(() => {
         if (!overlay.hidden) ensureIframeMounted();
       });
-    } else {
-      unmountIframe();
     }
   };
 
@@ -118,9 +123,16 @@ function mountToggleAndOverlay(rawJson) {
     if (!data || typeof data !== "object") return;
     if (data.type === "rs-json-visualize:ready") {
       viewerReady = true;
-      sendPayload();
+      payloadSent = true;
+      sendPayload(true);
+      if (!overlay.hidden) {
+        try {
+          iframe.contentWindow.focus();
+        } catch (_) {}
+      }
     } else if (data.type === "rs-json-visualize:escape") {
       setMode("raw");
+      rawBtn.focus();
     }
   });
 

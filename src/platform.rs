@@ -73,7 +73,11 @@ pub fn save_text_file(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn download_binary_file(suggested_name: &str, bytes: &[u8], mime: &str) -> Result<String, String> {
+pub fn download_binary_file(
+    suggested_name: &str,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<String, String> {
     wasm_impl::save_bytes_via_host_or_download(suggested_name, bytes, mime)
 }
 
@@ -277,7 +281,10 @@ mod wasm_impl {
         Ok(())
     }
 
-    pub fn open_web_file_picker(ctx: egui::Context, tx: mpsc::Sender<Result<ImportedLocalFile, String>>) {
+    pub fn open_web_file_picker(
+        ctx: egui::Context,
+        tx: mpsc::Sender<Result<ImportedLocalFile, String>>,
+    ) {
         let Some(window) = web_sys::window() else {
             let _ = tx.send(Err("No browser window".to_string()));
             return;

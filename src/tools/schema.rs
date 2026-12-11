@@ -292,14 +292,28 @@ fn validate_at(
                     for (idx, item) in arr.iter().enumerate() {
                         if let Some(sub_schema) = tuple_schemas.get(idx) {
                             let child_path = format!("{path}[{idx}]");
-                            validate_at(item, sub_schema, root_schema, &child_path, errors, depth + 1);
+                            validate_at(
+                                item,
+                                sub_schema,
+                                root_schema,
+                                &child_path,
+                                errors,
+                                depth + 1,
+                            );
                         }
                     }
                 }
                 _ => {
                     for (idx, item) in arr.iter().enumerate() {
                         let child_path = format!("{path}[{idx}]");
-                        validate_at(item, items_schema, root_schema, &child_path, errors, depth + 1);
+                        validate_at(
+                            item,
+                            items_schema,
+                            root_schema,
+                            &child_path,
+                            errors,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -311,7 +325,10 @@ fn validate_at(
             if (map.len() as u64) < min_p {
                 errors.push(SchemaError {
                     path: path.to_string(),
-                    message: format!("Object has {} properties, minProperties is {min_p}", map.len()),
+                    message: format!(
+                        "Object has {} properties, minProperties is {min_p}",
+                        map.len()
+                    ),
                 });
             }
         }
@@ -319,7 +336,10 @@ fn validate_at(
             if (map.len() as u64) > max_p {
                 errors.push(SchemaError {
                     path: path.to_string(),
-                    message: format!("Object has {} properties, maxProperties is {max_p}", map.len()),
+                    message: format!(
+                        "Object has {} properties, maxProperties is {max_p}",
+                        map.len()
+                    ),
                 });
             }
         }
@@ -393,7 +413,14 @@ fn validate_at(
 
     if let Some(not_schema) = obj.get("not") {
         let mut sub_errs = Vec::new();
-        validate_at(instance, not_schema, root_schema, path, &mut sub_errs, depth + 1);
+        validate_at(
+            instance,
+            not_schema,
+            root_schema,
+            path,
+            &mut sub_errs,
+            depth + 1,
+        );
         if sub_errs.is_empty() {
             errors.push(SchemaError {
                 path: path.to_string(),

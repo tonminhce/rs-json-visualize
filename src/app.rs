@@ -1,8 +1,8 @@
+use crate::export::ExportConfig;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::{copy_graph_to_clipboard, save_export_image};
 #[cfg(target_arch = "wasm32")]
 use crate::export::{encode_export_bytes, ExportFormat};
-use crate::export::ExportConfig;
 use crate::formats::{content_to_value, default_sample_json, value_to_content, FileFormat};
 use crate::graph::{
     collect_auto_collapse_paths, collect_root_collapse_paths,
@@ -10,13 +10,17 @@ use crate::graph::{
     parser::parse_graph,
     prune_collapsed_paths, GraphData, LayoutDirection, PathSegment,
 };
+use crate::motion::IntroAnimation;
 use crate::platform::{self, HostDocumentUpdate, ImportedLocalFile};
 use crate::theme::{apply_egui_visuals, ThemePalette};
 use crate::tools::{
     schema::{default_sample_schema, validate_schema, SchemaError},
     typegen::{generate_types, TypeLanguage},
 };
-use crate::ui::{code_editor, graph_view, modals, top_bar, tree_view};
+use crate::ui::{
+    code_editor, command_palette, graph_view, icons, inspector, modals, status_bar, top_bar,
+    tree_view, welcome,
+};
 use eframe::egui::{self, Color32, Galley, Pos2, Rect, Vec2};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -27,6 +31,8 @@ use std::sync::{
 };
 use std::time::Duration;
 use web_time::Instant;
+
+type ImportUrlRx = Receiver<Result<(String, Option<FileFormat>), String>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
@@ -99,6 +105,7 @@ pub enum TreeRowValueKind {
 #[derive(Clone, Debug)]
 pub struct FlatTreeRow {
     pub path: String,
+    pub path_segments: Vec<PathSegment>,
     pub depth: usize,
     pub key: String,
     pub is_array_index: bool,
@@ -122,6 +129,7 @@ pub struct JsonGraphApp {
     pub doc_version: u64,
     pub cached_line_count: usize,
     pub editor_galley_cache: Option<EditorGalleyCache>,
+    pub editor_cursor_line: Option<usize>,
 
     pub parsed_value: Option<Value>,
     pub graph: Arc<GraphData>,
@@ -152,6 +160,13 @@ pub struct JsonGraphApp {
     pub editor_collapsed: bool,
     pub is_fullscreen: bool,
     pub preferences_open: bool,
+    pub reduced_motion: bool,
+    pub inspector_open: bool,
+    pub command_palette_open: bool,
+    pub command_palette_focus_req: bool,
+    pub command_palette_query: String,
+    pub command_palette_idx: usize,
+    pub intro: IntroAnimation,
 
     pub collapsed_paths: HashSet<Vec<PathSegment>>,
 
@@ -161,10 +176,14 @@ pub struct JsonGraphApp {
     pub target_pan: Vec2,
     pub target_zoom: f32,
     pub camera_animating: bool,
+    pub lod_tier: u8,
     pub needs_fit_on_next_rect: bool,
     pub last_canvas_rect: Option<Rect>,
     pub pending_pin_collapse: Option<(Vec<PathSegment>, Pos2)>,
     pub selected_node_id: Option<usize>,
+    pub selected_lineage_nodes: HashSet<usize>,
+    pub selected_tree_idx: Option<usize>,
+    pub copied_feedback: Option<(String, Instant)>,
 
     // Reusable per-frame frustum culling buffers (zero heap churn)
     pub cull_nodes_buf: Vec<usize>,
@@ -198,7 +217,7 @@ pub struct JsonGraphApp {
 
     pub import_url: String,
     pub import_fetching: bool,
-    pub import_rx: Option<Receiver<Result<(String, Option<FileFormat>), String>>>,
+    pub import_rx: Option<ImportUrlRx>,
 
     pub export_config: ExportConfig,
     pub export_in_flight: bool,
@@ -233,7 +252,22 @@ pub struct JsonGraphApp {
 
 impl JsonGraphApp {
     pub fn new(screenshot_path: Option<PathBuf>) -> Self {
-        Self::new_with_mode(AppMode::Editor, screenshot_path, None)
+        Self::new_with_options(AppMode::Editor, screenshot_path, None, true, false)
+    }
+
+    pub fn new_with_options(
+        app_mode: AppMode,
+        screenshot_path: Option<PathBuf>,
+        host_rx: Option<Receiver<HostDocumentUpdate>>,
+        dark_mode: bool,
+        show_welcome: bool,
+    ) -> Self {
+        let mut app = Self::new_with_mode(app_mode, screenshot_path, host_rx);
+        app.dark_mode = dark_mode;
+        if show_welcome {
+            app.intro.trigger();
+        }
+        app
     }
 
     pub fn new_web(mode: AppMode, host_rx: Receiver<HostDocumentUpdate>) -> Self {
@@ -241,6 +275,8 @@ impl JsonGraphApp {
         if mode == AppMode::Widget {
             app.editor_collapsed = true;
             app.selected_node_id = None;
+            app.selected_lineage_nodes.clear();
+            app.inspector_open = false;
         }
         app
     }
@@ -253,12 +289,7 @@ impl JsonGraphApp {
         let initial_text = default_sample_json();
         let initial_lines = count_lines(&initial_text);
         let initial_value = content_to_value(&initial_text, FileFormat::Json).ok();
-        let initial_graph = Arc::new(
-            initial_value
-                .as_ref()
-                .map(parse_graph)
-                .unwrap_or_default(),
-        );
+        let initial_graph = Arc::new(initial_value.as_ref().map(parse_graph).unwrap_or_default());
         let collapsed = HashSet::new();
         let layout = Arc::new(compute_layout(
             &initial_graph,
@@ -266,12 +297,13 @@ impl JsonGraphApp {
             LayoutDirection::Right,
         ));
 
-        Self {
+        let mut app = Self {
             text: initial_text,
             format: FileFormat::Json,
             doc_version: 1,
             cached_line_count: initial_lines,
             editor_galley_cache: None,
+            editor_cursor_line: Some(0),
             parsed_value: initial_value,
             graph: initial_graph,
             layout,
@@ -297,16 +329,27 @@ impl JsonGraphApp {
             editor_collapsed: false,
             is_fullscreen: false,
             preferences_open: false,
+            reduced_motion: false,
+            inspector_open: false,
+            command_palette_open: false,
+            command_palette_focus_req: false,
+            command_palette_query: String::new(),
+            command_palette_idx: 0,
+            intro: IntroAnimation::default(),
             collapsed_paths: collapsed,
             pan: Vec2::ZERO,
             zoom: 1.0,
             target_pan: Vec2::ZERO,
             target_zoom: 1.0,
             camera_animating: false,
+            lod_tier: 2,
             needs_fit_on_next_rect: true,
             last_canvas_rect: None,
             pending_pin_collapse: None,
             selected_node_id: Some(1),
+            selected_lineage_nodes: HashSet::new(),
+            selected_tree_idx: None,
+            copied_feedback: None,
             cull_nodes_buf: Vec::new(),
             cull_edges_buf: Vec::new(),
             cull_node_seen: Vec::new(),
@@ -351,7 +394,9 @@ impl JsonGraphApp {
             screenshot_requested: false,
             #[cfg(not(target_arch = "wasm32"))]
             screenshot_saved: false,
-        }
+        };
+        app.rebuild_lineage();
+        app
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -520,34 +565,27 @@ impl JsonGraphApp {
                 self.auto_collapse_threshold,
             );
             self.apply_parse_job_result(result, fit_view);
-            return;
-        }
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let text = self.text.clone();
+                let format = self.format;
+                let collapsed = self.collapsed_paths.clone();
+                let direction = self.direction;
+                let partial = self.partial_render_enabled;
+                let threshold = self.auto_collapse_threshold;
+                self.pending_fit_after_reparse = fit_view;
+                self.parse_in_flight = true;
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let text = self.text.clone();
-            let format = self.format;
-            let collapsed = self.collapsed_paths.clone();
-            let direction = self.direction;
-            let partial = self.partial_render_enabled;
-            let threshold = self.auto_collapse_threshold;
-            self.pending_fit_after_reparse = fit_view;
-            self.parse_in_flight = true;
-
-            let (tx, rx) = mpsc::channel();
-            self.parse_rx = Some(rx);
-            std::thread::spawn(move || {
-                let res = run_parse_job(
-                    gen_id,
-                    &text,
-                    format,
-                    &collapsed,
-                    direction,
-                    partial,
-                    threshold,
-                );
-                let _ = tx.send(res);
-            });
+                let (tx, rx) = mpsc::channel();
+                self.parse_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let res = run_parse_job(
+                        gen_id, &text, format, &collapsed, direction, partial, threshold,
+                    );
+                    let _ = tx.send(res);
+                });
+            }
         }
     }
 
@@ -569,6 +607,7 @@ impl JsonGraphApp {
                 }
                 self.parsed_value = Some(val);
                 self.tree_dirty = true;
+                self.rebuild_lineage();
                 self.recompute_search_matches(false);
                 if let Some(cnt) = res.auto_collapsed_count {
                     self.show_toast(
@@ -603,10 +642,159 @@ impl JsonGraphApp {
             &self.collapsed_paths,
             self.direction,
         ));
+        self.rebuild_lineage();
         self.recompute_search_matches(false);
     }
 
-    pub fn toggle_collapse_path(&mut self, path: Vec<PathSegment>, button_screen_pos: Option<Pos2>) {
+    pub fn set_copied_feedback(&mut self, tag: impl Into<String>) {
+        self.copied_feedback = Some((tag.into(), Instant::now() + Duration::from_millis(1300)));
+    }
+
+    pub fn is_copied_active(&self, tag: &str) -> bool {
+        self.copied_feedback
+            .as_ref()
+            .is_some_and(|(t, until)| t == tag && Instant::now() < *until)
+    }
+
+    pub fn update_lod_tier(&mut self, zoom: f32) -> u8 {
+        self.lod_tier = match self.lod_tier {
+            0 => {
+                if zoom >= 0.54 {
+                    2
+                } else if zoom >= 0.28 {
+                    1
+                } else {
+                    0
+                }
+            }
+            1 => {
+                if zoom < 0.23 {
+                    0
+                } else if zoom >= 0.54 {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => {
+                if zoom < 0.23 {
+                    0
+                } else if zoom < 0.47 {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
+        self.lod_tier
+    }
+
+    pub fn rebuild_lineage(&mut self) {
+        self.selected_lineage_nodes.clear();
+        let Some(mut cur_id) = self.selected_node_id else {
+            return;
+        };
+        if self.graph.node(cur_id).is_none() {
+            return;
+        }
+        let mut hops = 0usize;
+        while hops <= 256 {
+            self.selected_lineage_nodes.insert(cur_id);
+            let Some(pid) = self.graph.node(cur_id).and_then(|n| n.parent_id) else {
+                break;
+            };
+            cur_id = pid;
+            hops += 1;
+        }
+        if let Some(sel) = self.selected_node_id {
+            for &cid in self.layout.children_of(sel) {
+                self.selected_lineage_nodes.insert(cid);
+            }
+        }
+    }
+
+    pub fn select_node(&mut self, node_id: Option<usize>, open_inspector: bool) {
+        self.selected_node_id = node_id;
+        self.node_edit_active = false;
+        self.node_edit_error = None;
+        if let Some(nid) = node_id {
+            if let Some(node) = self.graph.node(nid) {
+                let preview = if let Some(v) = self.get_value_at_path(&node.path) {
+                    serde_json::to_string_pretty(&v).unwrap_or_default()
+                } else {
+                    "{}".to_string()
+                };
+                self.node_edit_buffer = preview;
+            }
+            if open_inspector {
+                self.inspector_open = true;
+            }
+        }
+        self.rebuild_lineage();
+    }
+
+    pub fn select_by_path(&mut self, path: &[PathSegment], open_inspector: bool, focus: bool) {
+        if let Some(node_id) = self
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.path == path)
+            .map(|n| n.id)
+        {
+            self.select_node(Some(node_id), open_inspector);
+            if focus {
+                self.focus_node(node_id, Some(1.0), true);
+            }
+        }
+    }
+
+    pub fn fit_subtree(&mut self, root_id: usize) {
+        let Some(canvas) = self.last_canvas_rect else {
+            return;
+        };
+        if canvas.width() <= 10.0 || canvas.height() <= 10.0 {
+            return;
+        }
+        let Some(mut bounds) = self.layout.rect_of(root_id) else {
+            return;
+        };
+        let mut stack = vec![root_id];
+        let mut visited = HashSet::new();
+        while let Some(nid) = stack.pop() {
+            if !visited.insert(nid) {
+                continue;
+            }
+            if let Some(r) = self.layout.rect_of(nid) {
+                bounds = bounds.union(r);
+            }
+            for &cid in self.layout.children_of(nid) {
+                stack.push(cid);
+            }
+        }
+        let pad_factor = 0.84_f32;
+        let zx = (canvas.width() * pad_factor) / bounds.width().max(1.0);
+        let zy = (canvas.height() * pad_factor) / bounds.height().max(1.0);
+        let min_z = self.min_zoom();
+        let new_zoom = zx.min(zy).clamp(min_z, 1.35);
+        let new_pan = bounds.center().to_vec2();
+        if !self.reduced_motion && self.screenshot_path.is_none() {
+            self.target_zoom = new_zoom;
+            self.target_pan = new_pan;
+            self.camera_animating = true;
+        } else {
+            self.zoom = new_zoom;
+            self.pan = new_pan;
+            self.target_zoom = new_zoom;
+            self.target_pan = new_pan;
+            self.camera_animating = false;
+        }
+    }
+
+    pub fn toggle_collapse_path(
+        &mut self,
+        path: Vec<PathSegment>,
+        button_screen_pos: Option<Pos2>,
+    ) {
         if self.collapsed_paths.contains(&path) {
             self.collapsed_paths.remove(&path);
         } else {
@@ -637,7 +825,10 @@ impl JsonGraphApp {
         self.direction = self.direction.next();
         self.relayout_only();
         self.fit_view(true);
-        self.show_toast(format!("Layout direction: {}", self.direction.label()), false);
+        self.show_toast(
+            format!("Layout direction: {}", self.direction.label()),
+            false,
+        );
     }
 
     /// Dynamic minimum zoom scaled to graph bounds so huge graphs can always zoom all the way out (#202, #412).
@@ -651,7 +842,7 @@ impl JsonGraphApp {
         let zx = (canvas.width() * 0.86) / self.layout.bounds.width().max(1.0);
         let zy = (canvas.height() * 0.86) / self.layout.bounds.height().max(1.0);
         let fit = zx.min(zy);
-        (fit * 0.45).min(0.08).max(0.004)
+        (fit * 0.45).clamp(0.004, 0.08)
     }
 
     pub fn current_viewport_world(&self) -> Option<Rect> {
@@ -685,7 +876,7 @@ impl JsonGraphApp {
         let new_zoom = zx.min(zy).clamp(min_z, 1.35);
         let new_pan = bounds.center().to_vec2();
 
-        if animate && self.screenshot_path.is_none() {
+        if animate && !self.reduced_motion && self.screenshot_path.is_none() {
             self.target_zoom = new_zoom;
             self.target_pan = new_pan;
             self.camera_animating = true;
@@ -715,6 +906,7 @@ impl JsonGraphApp {
             return;
         };
         self.selected_node_id = Some(node_id);
+        self.rebuild_lineage();
 
         let canvas_w = self
             .last_canvas_rect
@@ -728,15 +920,13 @@ impl JsonGraphApp {
             .unwrap_or_else(|| self.zoom.max(0.75).min(fit_node_zoom))
             .clamp(min_z, 3.0);
 
-        let target_y = if let Some(ri) = row_idx {
-            (rect.min.y + (ri as f32 + 0.5) * crate::graph::parser::ROW_HEIGHT)
-                .clamp(rect.min.y, rect.max.y)
-        } else {
-            rect.center().y
+        let target_y = match (row_idx, self.graph.node(node_id)) {
+            (Some(ri), Some(node)) => node.row_center_y(rect, ri).clamp(rect.min.y, rect.max.y),
+            _ => rect.center().y,
         };
         let target_pt = Vec2::new(rect.center().x, target_y);
 
-        if animate && self.screenshot_path.is_none() {
+        if animate && !self.reduced_motion && self.screenshot_path.is_none() {
             self.target_pan = target_pt;
             self.target_zoom = zoom;
             self.camera_animating = true;
@@ -784,7 +974,8 @@ impl JsonGraphApp {
                         if dir == NavDir::PrevSibling {
                             sibs.get(pos.saturating_sub(1)).copied()
                         } else {
-                            sibs.get((pos + 1).min(sibs.len().saturating_sub(1))).copied()
+                            sibs.get((pos + 1).min(sibs.len().saturating_sub(1)))
+                                .copied()
                         }
                     } else {
                         None
@@ -1191,7 +1382,11 @@ impl JsonGraphApp {
         }
     }
 
-    pub fn update_value_at_path(&mut self, path: &[PathSegment], new_val: Value) -> Result<(), String> {
+    pub fn update_value_at_path(
+        &mut self,
+        path: &[PathSegment],
+        new_val: Value,
+    ) -> Result<(), String> {
         let mut root = self
             .parsed_value
             .clone()
@@ -1215,24 +1410,21 @@ impl JsonGraphApp {
     }
 
     pub fn open_node_modal(&mut self, node_id: usize) {
-        self.selected_node_id = Some(node_id);
-        self.node_edit_active = false;
-        self.node_edit_error = None;
-        if let Some(node) = self.graph.node(node_id) {
-            let preview = if let Some(v) = self.get_value_at_path(&node.path) {
-                serde_json::to_string_pretty(&v).unwrap_or_default()
-            } else {
-                "{}".to_string()
-            };
-            self.node_edit_buffer = preview;
-        }
-        self.active_modal = Some(ActiveModal::NodeInspector(node_id));
+        self.select_node(Some(node_id), true);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.wants_keyboard_input();
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.intro.active {
+                self.intro.dismiss();
+                return;
+            }
+            if self.command_palette_open {
+                self.command_palette_open = false;
+                return;
+            }
             if self.active_modal.is_some() {
                 self.active_modal = None;
                 return;
@@ -1247,6 +1439,10 @@ impl JsonGraphApp {
                 self.recompute_search_matches(false);
                 return;
             }
+            if self.inspector_open {
+                self.inspector_open = false;
+                return;
+            }
             if self.app_mode == AppMode::Widget {
                 platform::notify_host_escape();
                 return;
@@ -1254,6 +1450,17 @@ impl JsonGraphApp {
         }
 
         ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
+                self.command_palette_open = !self.command_palette_open;
+                if self.command_palette_open {
+                    self.command_palette_focus_req = true;
+                    self.command_palette_query.clear();
+                    self.command_palette_idx = 0;
+                }
+            }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::I) {
+                self.inspector_open = !self.inspector_open;
+            }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) {
                 self.search_open = true;
                 self.search_focus_requested = true;
@@ -1275,7 +1482,7 @@ impl JsonGraphApp {
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus) {
                 self.adjust_zoom_factor(0.8);
             }
-            if !wants_kb {
+            if !wants_kb && !self.command_palette_open && !self.intro.active {
                 if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Num1) {
                     self.focus_root_node();
                 }
@@ -1408,14 +1615,17 @@ impl eframe::App for JsonGraphApp {
 
         if self.app_mode == AppMode::Editor {
             top_bar::show(self, ctx, &palette);
+            status_bar::show(self, ctx, &palette);
 
             if !self.editor_collapsed {
                 code_editor::show(self, ctx, &palette);
             }
         }
 
+        inspector::show(self, ctx, &palette);
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.grid_bg))
+            .frame(egui::Frame::NONE.fill(palette.canvas))
             .show(ctx, |ui| match self.view_mode {
                 ViewMode::Graph => graph_view::show(self, ui, &palette),
                 ViewMode::Tree => tree_view::show(self, ui, &palette),
@@ -1426,34 +1636,63 @@ impl eframe::App for JsonGraphApp {
         }
 
         modals::show(self, ctx, &palette);
+        command_palette::show(self, ctx, &palette);
+        welcome::show(self, ctx, &palette);
+
+        if let Some((_tag, until)) = &self.copied_feedback {
+            if Instant::now() < *until {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            } else {
+                self.copied_feedback = None;
+            }
+        }
 
         if let Some(toast) = &self.toast {
             if Instant::now() < toast.expires_at {
-                let bg = if toast.is_error {
-                    Color32::from_rgb(185, 28, 28)
-                } else if self.dark_mode {
-                    Color32::from_rgb(38, 42, 48)
+                let (bg, border, icon, icon_col) = if toast.is_error {
+                    (
+                        palette.surface_elevated,
+                        palette.error,
+                        icons::Icon::ErrorCircle,
+                        palette.error,
+                    )
                 } else {
-                    Color32::from_rgb(30, 41, 59)
+                    (
+                        palette.surface_elevated,
+                        palette.border_strong,
+                        icons::Icon::CheckCircle,
+                        palette.success,
+                    )
+                };
+                let bottom_offset = if self.app_mode == AppMode::Editor {
+                    -38.0
+                } else {
+                    -64.0
                 };
                 egui::Area::new(egui::Id::new("toast_overlay"))
-                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom_offset))
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(bg)
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 35),
+                            .corner_radius(egui::CornerRadius::same(
+                                crate::theme::Tokens::RADIUS_MD,
                             ))
-                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .stroke(egui::Stroke::new(1.0_f32, border))
+                            .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&toast.text)
-                                        .color(Color32::WHITE)
-                                        .size(12.5),
-                                );
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        Vec2::splat(14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::draw_icon(ui.painter(), ir, icon, icon_col);
+                                    ui.label(
+                                        egui::RichText::new(&toast.text)
+                                            .color(palette.text_primary)
+                                            .size(12.0),
+                                    );
+                                });
                             });
                     });
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -1549,10 +1788,14 @@ fn set_value_at_path(root: &mut Value, path: &[PathSegment], new_val: Value) -> 
     for seg in &path[..path.len() - 1] {
         match (cur, seg) {
             (Value::Object(map), PathSegment::Key(k)) => {
-                cur = map.get_mut(k).ok_or_else(|| format!("Key `{k}` not found"))?;
+                cur = map
+                    .get_mut(k)
+                    .ok_or_else(|| format!("Key `{k}` not found"))?;
             }
             (Value::Array(arr), PathSegment::Index(i)) => {
-                cur = arr.get_mut(*i).ok_or_else(|| format!("Index {i} out of bounds"))?;
+                cur = arr
+                    .get_mut(*i)
+                    .ok_or_else(|| format!("Index {i} out of bounds"))?;
             }
             _ => return Err("Path segment mismatch".to_string()),
         }

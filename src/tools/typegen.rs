@@ -418,7 +418,10 @@ fn gen_typescript(root: &InferredType) -> String {
                     let field_ty = emit(&f.field_type, &f.raw_name, used, defs);
                     lines.push(format!("  {}{q}: {};", ts_ident(&f.raw_name), field_ty));
                 }
-                defs.push(format!("export interface {name} {{\n{}\n}}", lines.join("\n")));
+                defs.push(format!(
+                    "export interface {name} {{\n{}\n}}",
+                    lines.join("\n")
+                ));
                 name
             }
         }
@@ -485,11 +488,12 @@ fn gen_go(root: &InferredType) -> String {
                     for f in &fields {
                         let go_name = to_pascal_case(&f.raw_name);
                         let go_ty = emit(&f.field_type, &f.raw_name, used, defs);
-                        let field_ty = if f.optional && !go_ty.starts_with('*') && !go_ty.starts_with("[]") {
-                            format!("*{go_ty}")
-                        } else {
-                            go_ty
-                        };
+                        let field_ty =
+                            if f.optional && !go_ty.starts_with('*') && !go_ty.starts_with("[]") {
+                                format!("*{go_ty}")
+                            } else {
+                                go_ty
+                            };
                         max_name_len = max_name_len.max(go_name.len());
                         max_type_len = max_type_len.max(field_ty.len());
                         let omitempty = if f.optional { ",omitempty" } else { "" };

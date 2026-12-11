@@ -3,9 +3,9 @@ use crate::export::{
     estimate_export_dimensions, parse_bg_color, ExportFormat, ExportScope, EXPORT_SWATCHES,
 };
 use crate::formats::{content_to_value, FileFormat};
-use crate::graph::{format_json_path, PathSegment, RowKind};
+use crate::motion::{self, ease_out_expo_approx};
 use crate::platform;
-use crate::theme::ThemePalette;
+use crate::theme::{medium_font, ThemePalette, Tokens};
 use crate::tools::{
     jq::run_jq,
     jsonpath::run_jsonpath,
@@ -13,61 +13,86 @@ use crate::tools::{
 };
 use crate::ui::{
     code_editor::build_syntax_job,
+    components,
     icons::{self, Icon},
 };
-use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, StrokeKind, Vec2};
-use serde_json::{Map, Value};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Id, Sense, Stroke, StrokeKind, Vec2};
 
 pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+    let modal_t = ease_out_expo_approx(motion::animate_t(
+        ctx,
+        Id::new("modal_dialog_t"),
+        app.active_modal.is_some(),
+        Tokens::DUR_MODAL,
+        app.reduced_motion,
+    ));
+
     let Some(modal) = app.active_modal else {
         return;
     };
 
-    // Dimmed modal backdrop
+    if let ActiveModal::NodeInspector(nid) = modal {
+        app.select_node(Some(nid), true);
+        app.active_modal = None;
+        return;
+    }
+
     let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new("modal_backdrop"))
+    egui::Area::new(Id::new("modal_backdrop"))
         .fixed_pos(screen.min)
-        .order(egui::Order::Middle)
+        .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 125),
-            );
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, palette.backdrop);
             if resp.clicked() {
                 app.active_modal = None;
             }
         });
 
+    let y_slide = (1.0 - modal_t) * 8.0;
     match modal {
-        ActiveModal::NodeInspector(node_id) => show_node_modal(app, ctx, palette, node_id),
-        ActiveModal::Import => show_import_modal(app, ctx, palette),
-        ActiveModal::Export => show_export_modal(app, ctx, palette),
-        ActiveModal::Jq => show_jq_modal(app, ctx, palette),
-        ActiveModal::JsonPath => show_jsonpath_modal(app, ctx, palette),
-        ActiveModal::JsonSchema => show_schema_modal(app, ctx, palette),
-        ActiveModal::TypeGen => show_typegen_modal(app, ctx, palette),
+        ActiveModal::NodeInspector(_) => {}
+        ActiveModal::Import => show_import_modal(app, ctx, palette, y_slide),
+        ActiveModal::Export => show_export_modal(app, ctx, palette, y_slide),
+        ActiveModal::Jq => show_jq_modal(app, ctx, palette, y_slide),
+        ActiveModal::JsonPath => show_jsonpath_modal(app, ctx, palette, y_slide),
+        ActiveModal::JsonSchema => show_schema_modal(app, ctx, palette, y_slide),
+        ActiveModal::TypeGen => show_typegen_modal(app, ctx, palette, y_slide),
     }
 }
 
-fn modal_header(ui: &mut egui::Ui, title: &str, palette: &ThemePalette) -> bool {
+fn dialog_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    palette: &ThemePalette,
+) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .strong()
-                .size(15.0)
-                .color(palette.interactive_hover),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::icon_button(
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .font(medium_font(Tokens::FONT_DIALOG))
+                    .color(palette.text_primary),
+            );
+            if let Some(sub) = subtitle {
+                ui.label(
+                    egui::RichText::new(sub)
+                        .font(FontId::proportional(Tokens::FONT_META))
+                        .color(palette.text_muted),
+                );
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            if components::icon_button(
                 ui,
                 Icon::CloseX,
-                15.0,
-                palette.interactive_normal,
-                palette.interactive_hover,
-                None,
+                Tokens::ICON_XS,
+                false,
+                true,
+                palette,
+                false,
                 "Close (Esc)",
             )
             .clicked()
@@ -76,251 +101,69 @@ fn modal_header(ui: &mut egui::Ui, title: &str, palette: &ThemePalette) -> bool 
             }
         });
     });
-    ui.separator();
+    ui.add_space(6.0);
+    components::divider_h(ui, palette);
+    ui.add_space(8.0);
     close
 }
 
-fn show_node_modal(
+fn dialog_frame(palette: &ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0_f32, palette.border_strong))
+        .corner_radius(CornerRadius::same(Tokens::RADIUS_DIALOG))
+        .inner_margin(egui::Margin::same(16))
+}
+
+fn show_import_modal(
     app: &mut JsonGraphApp,
     ctx: &egui::Context,
     palette: &ThemePalette,
-    node_id: usize,
+    y_slide: f32,
 ) {
-    let Some(node) = app.graph.node(node_id).cloned() else {
-        app.active_modal = None;
-        return;
-    };
-
-    let content_preview = if node.is_single_value && node.rows.len() == 1 {
-        node.rows[0].display_value.clone()
-    } else {
-        let mut obj = Map::new();
-        for row in &node.rows {
-            if !matches!(row.kind, RowKind::Object { .. } | RowKind::Array { .. }) {
-                if let Some(k) = &row.key {
-                    obj.insert(k.clone(), row.raw_value.clone());
-                }
-            }
-        }
-        serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
-    };
-    let json_path_str = format_json_path(&node.path);
-
-    let mut close_now = false;
-    egui::Window::new("Node Inspector")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(520.0, 440.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            if modal_header(ui, "Node Content & Inspector", palette) {
-                close_now = true;
-            }
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Content").strong().size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::icon_button(
-                        ui,
-                        Icon::Copy,
-                        14.0,
-                        palette.interactive_normal,
-                        palette.interactive_hover,
-                        None,
-                        "Copy content",
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(content_preview.clone());
-                        app.show_toast("Copied node content", false);
-                    }
-                    let edit_tip = if app.node_edit_active {
-                        "Cancel inline edit"
-                    } else {
-                        "Edit node JSON directly"
-                    };
-                    if icons::icon_button(
-                        ui,
-                        Icon::Pencil,
-                        14.0,
-                        palette.interactive_normal,
-                        palette.interactive_hover,
-                        if app.node_edit_active {
-                            Some(Color32::from_rgba_unmultiplied(59, 130, 246, 55))
-                        } else {
-                            None
-                        },
-                        edit_tip,
-                    )
-                    .clicked()
-                    {
-                        app.node_edit_active = !app.node_edit_active;
-                        app.node_edit_error = None;
-                    }
-                });
-            });
-
-            if app.node_edit_active {
-                let pal_clone = palette.clone();
-                let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                    let job = build_syntax_job(text, FileFormat::Json, &pal_clone, wrap_width);
-                    ui.fonts(|f| f.layout_job(job))
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt("node_edit_scroll")
-                    .max_height(210.0)
-                    .show(ui, |ui| {
-                        ui.add_sized(
-                            Vec2::new(ui.available_width(), 195.0),
-                            egui::TextEdit::multiline(&mut app.node_edit_buffer)
-                                .code_editor()
-                                .layouter(&mut layouter),
-                        );
-                    });
-                if let Some(err) = &app.node_edit_error {
-                    ui.colored_label(palette.text_danger, err);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Apply Node Changes").clicked() {
-                        match serde_json::from_str::<Value>(&app.node_edit_buffer) {
-                            Ok(new_val) => {
-                                app.push_undo_snapshot(true);
-                                match app.update_value_at_path(&node.path, new_val) {
-                                    Ok(_) => {
-                                        app.node_edit_active = false;
-                                        app.node_edit_error = None;
-                                        app.show_toast("Updated node value", false);
-                                    }
-                                    Err(e) => app.node_edit_error = Some(e),
-                                }
-                            }
-                            Err(e) => {
-                                app.node_edit_error = Some(format!("Invalid JSON: {e}"));
-                            }
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        app.node_edit_active = false;
-                        app.node_edit_error = None;
-                    }
-                });
-            } else {
-                egui::Frame::NONE
-                    .fill(palette.editor_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("node_content_scroll")
-                            .max_height(210.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let job = build_syntax_job(
-                                    &content_preview,
-                                    FileFormat::Json,
-                                    palette,
-                                    ui.available_width(),
-                                );
-                                ui.label(job);
-                            });
-                    });
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("JSON Path").strong().size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::icon_button(
-                        ui,
-                        Icon::Copy,
-                        14.0,
-                        palette.interactive_normal,
-                        palette.interactive_hover,
-                        None,
-                        "Copy JSONPath",
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(json_path_str.clone());
-                        app.show_toast("Copied JSONPath", false);
-                    }
-                });
-            });
-
-            egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(&json_path_str)
-                            .font(FontId::monospace(12.5))
-                            .color(palette.node_key),
-                    );
-                });
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Focus This Node").clicked() {
-                    app.focus_node(node.id, Some(1.1), true);
-                    close_now = true;
-                }
-                if !node.path.is_empty() {
-                    if let Some(PathSegment::Key(_)) | Some(PathSegment::Index(_)) = node.path.last()
-                    {
-                        if ui.button("Collapse Subtree").clicked() {
-                            app.toggle_collapse_path(node.path.clone(), None);
-                            close_now = true;
-                        }
-                    }
-                }
-            });
-        });
-
-    if close_now {
-        app.active_modal = None;
-    }
-}
-
-fn show_import_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
     let mut close_now = false;
     egui::Window::new("Import File or URL")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(450.0, 290.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(456.0, 290.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "Import File or URL", palette) {
+            if dialog_header(
+                ui,
+                "Import Document",
+                Some("Load structured data from a remote URL or local filesystem."),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.add_space(6.0);
 
-            ui.label("Fetch JSON / YAML / XML / CSV from URL:");
+            ui.label(
+                egui::RichText::new("Remote URL")
+                    .font(medium_font(Tokens::FONT_META))
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut app.import_url)
-                        .desired_width(325.0)
+                        .desired_width(316.0)
                         .hint_text("https://example.com/data.json"),
                 );
                 let fetch_enabled = !app.import_url.trim().is_empty() && !app.import_fetching;
-                if ui
-                    .add_enabled(
-                        fetch_enabled,
-                        egui::Button::new(if app.import_fetching {
-                            "Fetching..."
-                        } else {
-                            "Fetch URL"
-                        }),
-                    )
-                    .clicked()
+                if components::primary_button(
+                    ui,
+                    if app.import_fetching {
+                        "Fetching..."
+                    } else {
+                        "Fetch URL"
+                    },
+                    fetch_enabled,
+                    palette,
+                )
+                .clicked()
                     || (edit.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && fetch_enabled)
@@ -332,33 +175,30 @@ fn show_import_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
 
             ui.add_space(12.0);
             egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(22))
+                .fill(palette.canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_default))
+                .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
+                .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {
-                        let (icon_r, _) =
-                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                        icons::draw_icon(
-                            ui.painter(),
-                            icon_r,
-                            Icon::Upload,
-                            palette.interactive_normal,
-                        );
+                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        icons::draw_icon(ui.painter(), icon_r, Icon::Upload, palette.text_muted);
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("Drop a file anywhere on the window or browse")
-                                .strong(),
+                            egui::RichText::new("Drop a file anywhere or browse local files")
+                                .font(medium_font(Tokens::FONT_BODY))
+                                .color(palette.text_primary),
                         );
                         ui.label(
                             egui::RichText::new("Supports .json, .jsonc, .yaml, .yml, .xml, .csv")
-                                .size(11.5)
-                                .color(palette.interactive_normal),
+                                .size(Tokens::FONT_META)
+                                .color(palette.text_muted),
                         );
                         ui.add_space(10.0);
-                        if ui.button("Browse Local File...").clicked() {
+                        if components::secondary_button(ui, "Browse Local File...", true, palette)
+                            .clicked()
+                        {
                             let (tx, rx) = std::sync::mpsc::channel();
                             app.file_import_rx = Some(rx);
                             platform::pick_local_file(ctx.clone(), tx);
@@ -372,67 +212,99 @@ fn show_import_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
     }
 }
 
-fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+fn show_export_modal(
+    app: &mut JsonGraphApp,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    y_slide: f32,
+) {
     let mut close_now = false;
     let viewport_world = app.current_viewport_world();
     let (est_w, est_h, downscaled) =
         estimate_export_dimensions(&app.layout, viewport_world, &app.export_config);
 
-    egui::Window::new("Download Image")
+    egui::Window::new("Export Image")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(450.0, 415.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(456.0, 424.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "Export Graph Image", palette) {
+            if dialog_header(
+                ui,
+                "Export Graph Image",
+                Some("Render self-contained vector SVG or antialiased raster captures."),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.add_space(6.0);
 
-            ui.label("File Name");
+            ui.label(
+                egui::RichText::new("File Name")
+                    .font(medium_font(Tokens::FONT_META))
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut app.export_config.filename)
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label("Format");
-                    ui.horizontal(|ui| {
-                        for fmt in ExportFormat::ALL {
-                            if ui
-                                .selectable_label(app.export_config.format == fmt, fmt.label())
-                                .clicked()
-                            {
-                                app.export_config.format = fmt;
-                            }
-                        }
-                    });
+                    ui.label(
+                        egui::RichText::new("Format")
+                            .font(medium_font(Tokens::FONT_META))
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(3.0);
+                    components::segmented_control(
+                        ui,
+                        Id::new("export_fmt_seg"),
+                        &mut app.export_config.format,
+                        &[
+                            (ExportFormat::Png, None, "PNG"),
+                            (ExportFormat::Jpeg, None, "JPEG"),
+                            (ExportFormat::Svg, None, "SVG"),
+                        ],
+                        palette,
+                        app.reduced_motion,
+                    );
                 });
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
-                    ui.label("Area");
-                    ui.horizontal(|ui| {
-                        for scope in [ExportScope::FullGraph, ExportScope::CurrentViewport] {
-                            if ui
-                                .selectable_label(app.export_config.scope == scope, scope.label())
-                                .clicked()
-                            {
-                                app.export_config.scope = scope;
-                            }
-                        }
-                    });
+                    ui.label(
+                        egui::RichText::new("Scope")
+                            .font(medium_font(Tokens::FONT_META))
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(3.0);
+                    components::segmented_control(
+                        ui,
+                        Id::new("export_scope_seg"),
+                        &mut app.export_config.scope,
+                        &[
+                            (ExportScope::FullGraph, None, "Full Graph"),
+                            (ExportScope::CurrentViewport, None, "Current View"),
+                        ],
+                        palette,
+                        app.reduced_motion,
+                    );
                 });
             });
 
+            ui.add_space(8.0);
             if app.export_config.format != ExportFormat::Svg {
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Resolution:");
-                    for (lbl, sc) in [("1x", 1.0_f32), ("2x (Crisp)", 2.0_f32)] {
+                    ui.label(
+                        egui::RichText::new("Resolution")
+                            .font(medium_font(Tokens::FONT_META))
+                            .color(palette.text_secondary),
+                    );
+                    for (lbl, sc) in [("1x", 1.0_f32), ("2x", 2.0_f32)] {
                         if ui
                             .selectable_label((app.export_config.scale - sc).abs() < 0.05, lbl)
                             .clicked()
@@ -441,48 +313,56 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         }
                     }
                     ui.label(
-                        egui::RichText::new(format!("~{est_w} x {est_h} px"))
-                            .size(11.5)
-                            .color(palette.interactive_normal),
+                        egui::RichText::new(format!("{est_w} x {est_h} px"))
+                            .font(FontId::monospace(Tokens::FONT_META))
+                            .color(palette.text_muted),
                     );
                 });
                 if downscaled {
                     ui.colored_label(
-                        palette.parent_arr,
-                        "Large graph auto-scaled to fit 8192px texture limit — use SVG or Current View for crisp zoomable detail.",
+                        palette.warning,
+                        "Auto-scaled to fit 8192px texture limit — choose SVG for unlimited zoom.",
                     );
                 }
             } else {
-                ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(format!("Self-contained vector SVG ({est_w} x {est_h})"))
-                        .size(11.5)
-                        .color(palette.interactive_normal),
+                    egui::RichText::new(format!("Vector SVG ({est_w} x {est_h} viewBox)"))
+                        .font(FontId::monospace(Tokens::FONT_META))
+                        .color(palette.text_muted),
                 );
             }
-            ui.add_space(8.0);
 
-            ui.label("Background Color");
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Background")
+                    .font(medium_font(Tokens::FONT_META))
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.export_config.bg_hex)
-                        .desired_width(180.0),
+                    egui::TextEdit::singleline(&mut app.export_config.bg_hex).desired_width(172.0),
                 );
                 let preview = parse_bg_color(&app.export_config.bg_hex);
                 let (pr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                 if let Some(c) = preview {
-                    ui.painter().rect_filled(pr, CornerRadius::same(4), c);
+                    ui.painter()
+                        .rect_filled(pr, CornerRadius::same(Tokens::RADIUS_SM), c);
                 } else {
-                    ui.painter().rect_filled(pr, CornerRadius::same(4), Color32::TRANSPARENT);
+                    ui.painter().rect_filled(
+                        pr,
+                        CornerRadius::same(Tokens::RADIUS_SM),
+                        Color32::TRANSPARENT,
+                    );
                     ui.painter().line_segment(
                         [pr.left_bottom(), pr.right_top()],
-                        Stroke::new(1.5_f32, Color32::RED),
+                        Stroke::new(1.25_f32, palette.error),
                     );
                 }
                 ui.painter().rect_stroke(
                     pr,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0_f32, palette.toolbar_border),
+                    CornerRadius::same(Tokens::RADIUS_SM),
+                    Stroke::new(1.0_f32, palette.border_default),
                     StrokeKind::Inside,
                 );
             });
@@ -492,25 +372,29 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                 for swatch in EXPORT_SWATCHES {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                     if swatch == "transparent" {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(4), palette.editor_bg);
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(Tokens::RADIUS_SM),
+                            palette.canvas,
+                        );
                         ui.painter().line_segment(
                             [rect.left_bottom(), rect.right_top()],
-                            Stroke::new(1.5_f32, Color32::RED),
+                            Stroke::new(1.25_f32, palette.error),
                         );
                     } else if let Some(col) = crate::graph::parser::parse_color_swatch(swatch) {
-                        ui.painter().rect_filled(rect, CornerRadius::same(4), col);
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(Tokens::RADIUS_SM), col);
                     }
                     let selected = app.export_config.bg_hex.eq_ignore_ascii_case(swatch);
                     ui.painter().rect_stroke(
                         rect,
-                        CornerRadius::same(4),
+                        CornerRadius::same(Tokens::RADIUS_SM),
                         Stroke::new(
-                            if selected { 2.0_f32 } else { 1.0_f32 },
+                            if selected { 1.8_f32 } else { 1.0_f32 },
                             if selected {
-                                palette.accent_blue
+                                palette.accent
                             } else {
-                                palette.toolbar_border
+                                palette.border_default
                             },
                         ),
                         StrokeKind::Inside,
@@ -522,20 +406,22 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
             });
 
             ui.add_space(12.0);
-            ui.separator();
+            components::divider_h(ui, palette);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let busy = app.export_in_flight;
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(if busy {
-                                "Exporting..."
-                            } else {
-                                "Download Image..."
-                            }),
-                        )
-                        .clicked()
+                    if components::primary_button(
+                        ui,
+                        if busy {
+                            "Exporting..."
+                        } else {
+                            "Export File..."
+                        },
+                        !busy,
+                        palette,
+                    )
+                    .clicked()
                     {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
@@ -560,16 +446,13 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                         }
                     }
 
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(if busy {
-                                "Copying..."
-                            } else {
-                                "Copy to Clipboard"
-                            }),
-                        )
-                        .clicked()
+                    if components::secondary_button(
+                        ui,
+                        if busy { "Copying..." } else { "Copy Image" },
+                        !busy,
+                        palette,
+                    )
+                    .clicked()
                     {
                         #[cfg(not(target_arch = "wasm32"))]
                         app.start_export_clipboard(palette.clone());
@@ -585,34 +468,41 @@ fn show_export_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
     }
 }
 
-fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+fn show_jq_modal(
+    app: &mut JsonGraphApp,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    y_slide: f32,
+) {
     let mut close_now = false;
     egui::Window::new("JSON Query (jq)")
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(560.0, 420.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(560.0, 424.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "JSON Query (jq)", palette) {
+            if dialog_header(
+                ui,
+                "JSON Query (jq)",
+                Some("Filter and reshape data with pipes, map(), select(), sort_by(), and object literals."),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.label(
-                egui::RichText::new(
-                    "Filter and reshape JSON using pipes, map(), select(), sort_by(), object literals, and slices.",
-                )
-                .size(12.0)
-                .color(palette.interactive_normal),
-            );
-            ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("jq").strong());
+                ui.label(
+                    egui::RichText::new("jq")
+                        .font(FontId::monospace(Tokens::FONT_BODY))
+                        .color(palette.text_muted),
+                );
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut app.jq_query)
                         .desired_width(f32::INFINITY)
-                        .font(FontId::monospace(13.0)),
+                        .font(FontId::monospace(Tokens::FONT_BODY)),
                 );
                 if resp.changed() {
                     if let Some(val) = &app.parsed_value {
@@ -622,6 +512,7 @@ fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePal
                 }
             });
 
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for preset in [
                     ".catalog | map(.name)",
@@ -640,16 +531,21 @@ fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePal
             });
 
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Preview").strong().size(12.0));
+            ui.label(
+                egui::RichText::new("Result Preview")
+                    .font(medium_font(Tokens::FONT_META))
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
             egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(6))
+                .fill(palette.canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("jq_preview_scroll")
-                        .max_height(210.0)
+                        .max_height(195.0)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             match &app.jq_preview {
@@ -663,18 +559,17 @@ fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePal
                                     ui.label(job);
                                 }
                                 Err(err) => {
-                                    ui.colored_label(palette.text_danger, err);
+                                    ui.colored_label(palette.error, err);
                                 }
                             }
                         });
                 });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_apply = app.jq_preview.is_ok();
-                    if ui
-                        .add_enabled(can_apply, egui::Button::new("Display on Graph"))
+                    if components::primary_button(ui, "Apply to Graph", can_apply, palette)
                         .clicked()
                     {
                         if let Ok(result_text) = app.jq_preview.clone() {
@@ -682,6 +577,9 @@ fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePal
                             app.show_toast("Applied jq query to graph", false);
                             close_now = true;
                         }
+                    }
+                    if components::secondary_button(ui, "Close", true, palette).clicked() {
+                        close_now = true;
                     }
                 });
             });
@@ -692,32 +590,35 @@ fn show_jq_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePal
     }
 }
 
-fn show_jsonpath_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+fn show_jsonpath_modal(
+    app: &mut JsonGraphApp,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    y_slide: f32,
+) {
     let mut close_now = false;
     egui::Window::new("JSON Path")
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(560.0, 420.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(560.0, 424.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "JSON Path", palette) {
+            if dialog_header(
+                ui,
+                "JSONPath Extractor",
+                Some("Query from root `$` with wildcards, recursive descent (`..`), slices, and filter predicates."),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.label(
-                egui::RichText::new(
-                    "Extract nodes from the root `$` using wildcards, recursive descent (`..`), slices, and filter predicates `[?(@.x > 0)]`.",
-                )
-                .size(12.0)
-                .color(palette.interactive_normal),
-            );
-            ui.add_space(6.0);
 
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.jsonpath_query)
                     .desired_width(f32::INFINITY)
-                    .font(FontId::monospace(13.0))
+                    .font(FontId::monospace(Tokens::FONT_BODY))
                     .hint_text("Enter JSONPath expression..."),
             );
             if resp.changed() {
@@ -727,6 +628,7 @@ fn show_jsonpath_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Th
                 }
             }
 
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for preset in [
                     "$.catalog[*].name",
@@ -745,16 +647,21 @@ fn show_jsonpath_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Th
             });
 
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Matches").strong().size(12.0));
+            ui.label(
+                egui::RichText::new("Matches")
+                    .font(medium_font(Tokens::FONT_META))
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
             egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(6))
+                .fill(palette.canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("jsonpath_preview_scroll")
-                        .max_height(210.0)
+                        .max_height(195.0)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             match &app.jsonpath_preview {
@@ -768,22 +675,27 @@ fn show_jsonpath_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Th
                                     ui.label(job);
                                 }
                                 Err(err) => {
-                                    ui.colored_label(palette.text_danger, err);
+                                    ui.colored_label(palette.error, err);
                                 }
                             }
                         });
                 });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_apply = app.jsonpath_preview.is_ok();
-                    if ui.add_enabled(can_apply, egui::Button::new("Run & Display")).clicked() {
+                    if components::primary_button(ui, "Apply to Graph", can_apply, palette)
+                        .clicked()
+                    {
                         if let Ok(result_text) = app.jsonpath_preview.clone() {
                             app.set_document(result_text, FileFormat::Json, true);
                             app.show_toast("Applied JSONPath result", false);
                             close_now = true;
                         }
+                    }
+                    if components::secondary_button(ui, "Close", true, palette).clicked() {
+                        close_now = true;
                     }
                 });
             });
@@ -794,27 +706,32 @@ fn show_jsonpath_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Th
     }
 }
 
-fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+fn show_schema_modal(
+    app: &mut JsonGraphApp,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    y_slide: f32,
+) {
     let mut close_now = false;
     egui::Window::new("JSON Schema")
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(560.0, 460.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(560.0, 464.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "JSON Schema Validation", palette) {
+            if dialog_header(
+                ui,
+                "JSON Schema Validation",
+                Some(
+                    "Validate live edits against Draft-04/07/2020-12 schemas with $ref resolution.",
+                ),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.label(
-                egui::RichText::new(
-                    "Apply a JSON Schema to validate your live document. Validation errors appear on the status badge.",
-                )
-                .size(12.0)
-                .color(palette.interactive_normal),
-            );
-            ui.add_space(6.0);
 
             let pal_clone = palette.clone();
             let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -823,9 +740,9 @@ fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
             };
 
             egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(6))
+                .fill(palette.canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -843,11 +760,12 @@ fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                 });
 
             if app.active_schema.is_some() {
+                ui.add_space(6.0);
                 if app.schema_errors.is_empty() {
-                    ui.colored_label(palette.text_positive, "Document passes active schema validation.");
+                    ui.colored_label(palette.success, "Document passes active schema validation.");
                 } else {
                     ui.colored_label(
-                        palette.text_danger,
+                        palette.error,
                         format!(
                             "{} schema error(s) — first: {}: {}",
                             app.schema_errors.len(),
@@ -858,15 +776,17 @@ fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                 }
             }
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Infer Schema from Data").clicked() {
+                if components::secondary_button(ui, "Infer Schema from Data", true, palette)
+                    .clicked()
+                {
                     if let Some(val) = &app.parsed_value {
                         app.schema_editor_text = generate_types(val, TypeLanguage::JsonSchema);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Apply").clicked() {
+                    if components::primary_button(ui, "Apply Schema", true, palette).clicked() {
                         match content_to_value(&app.schema_editor_text, FileFormat::Json) {
                             Ok(schema_val) => {
                                 app.active_schema = Some(schema_val);
@@ -879,7 +799,7 @@ fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
                             Err(err) => app.show_toast(format!("Invalid Schema: {err}"), true),
                         }
                     }
-                    if ui.button("Clear").clicked() {
+                    if components::secondary_button(ui, "Disable", true, palette).clicked() {
                         app.active_schema = None;
                         app.schema_errors.clear();
                         app.show_toast("Disabled JSON Schema", false);
@@ -894,23 +814,39 @@ fn show_schema_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &Them
     }
 }
 
-fn show_typegen_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+fn show_typegen_modal(
+    app: &mut JsonGraphApp,
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    y_slide: f32,
+) {
     let mut close_now = false;
     egui::Window::new("Generate Types")
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(580.0, 470.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_slide))
+        .fixed_size(Vec2::new(580.0, 474.0))
+        .frame(dialog_frame(palette))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if modal_header(ui, "Generate Types", palette) {
+            if dialog_header(
+                ui,
+                "Generate Types",
+                Some(
+                    "Infer strong interfaces and structs directly from the parsed data structure.",
+                ),
+                palette,
+            ) {
                 close_now = true;
             }
-            ui.add_space(4.0);
 
             ui.horizontal(|ui| {
-                ui.label("Target Language:");
+                ui.label(
+                    egui::RichText::new("Target:")
+                        .font(medium_font(Tokens::FONT_META))
+                        .color(palette.text_secondary),
+                );
                 egui::ComboBox::from_id_salt("typegen_lang_combo")
                     .width(210.0)
                     .selected_text(app.typegen_lang.label())
@@ -928,7 +864,7 @@ fn show_typegen_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &The
                         }
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Save File...").clicked() {
+                    if components::primary_button(ui, "Save File...", true, palette).clicked() {
                         let ext = app.typegen_lang.file_extension();
                         let filename = format!("types.{ext}");
                         match platform::save_text_file(
@@ -942,23 +878,23 @@ fn show_typegen_modal(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &The
                             Err(e) => app.show_toast(e, true),
                         }
                     }
-                    if ui.button("Copy Code").clicked() {
+                    if components::secondary_button(ui, "Copy Code", true, palette).clicked() {
                         ctx.copy_text(app.typegen_output.clone());
                         app.show_toast("Copied generated types", false);
                     }
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             egui::Frame::NONE
-                .fill(palette.editor_bg)
-                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
-                .corner_radius(CornerRadius::same(6))
+                .fill(palette.canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(Tokens::RADIUS_MD))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     egui::ScrollArea::both()
                         .id_salt("typegen_output_scroll")
-                        .max_height(345.0)
+                        .max_height(335.0)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let mut output_ro = app.typegen_output.clone();

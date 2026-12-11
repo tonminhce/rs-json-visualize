@@ -524,7 +524,9 @@ impl Parser {
                             Some(Tok::LParen) => {
                                 let k_expr = self.parse_expr()?;
                                 if !self.eat(&Tok::RParen) {
-                                    return Err("Expected `)` around dynamic object key".to_string());
+                                    return Err(
+                                        "Expected `)` around dynamic object key".to_string()
+                                    );
                                 }
                                 if !self.eat(&Tok::Colon) {
                                     return Err("Expected `:` after dynamic object key".to_string());
@@ -568,18 +570,16 @@ impl Parser {
                 "null" => Ok(Expr::Literal(Value::Null)),
                 _ => {
                     let mut args = Vec::new();
-                    if self.eat(&Tok::LParen) {
-                        if !self.eat(&Tok::RParen) {
-                            loop {
-                                args.push(self.parse_expr()?);
-                                if self.eat(&Tok::Semi) {
-                                    continue;
-                                }
-                                if self.eat(&Tok::RParen) {
-                                    break;
-                                }
-                                return Err(format!("Expected `;` or `)` in call `{name}(...)`"));
+                    if self.eat(&Tok::LParen) && !self.eat(&Tok::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.eat(&Tok::Semi) {
+                                continue;
                             }
+                            if self.eat(&Tok::RParen) {
+                                break;
+                            }
+                            return Err(format!("Expected `;` or `)` in call `{name}(...)`"));
                         }
                     }
                     Ok(Expr::Call(name, args))
@@ -653,7 +653,9 @@ fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
             } else if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
                 ua.cmp(&ub)
             } else {
-                na.as_f64().partial_cmp(&nb.as_f64()).unwrap_or(Ordering::Equal)
+                na.as_f64()
+                    .partial_cmp(&nb.as_f64())
+                    .unwrap_or(Ordering::Equal)
             }
         }
         (Value::String(sa), Value::String(sb)) => sa.cmp(sb),
@@ -676,11 +678,9 @@ fn contains_value(haystack: &Value, needle: &Value) -> bool {
         (Value::Array(ha), Value::Array(na)) => na
             .iter()
             .all(|n_item| ha.iter().any(|h_item| contains_value(h_item, n_item))),
-        (Value::Object(ho), Value::Object(no)) => no.iter().all(|(k, nv)| {
-            ho.get(k)
-                .map(|hv| contains_value(hv, nv))
-                .unwrap_or(false)
-        }),
+        (Value::Object(ho), Value::Object(no)) => no
+            .iter()
+            .all(|(k, nv)| ho.get(k).map(|hv| contains_value(hv, nv)).unwrap_or(false)),
         _ => haystack == needle,
     }
 }
@@ -697,9 +697,9 @@ fn eval_binop(op: &BinOp, a: &Value, b: &Value) -> Result<Value, String> {
         BinOp::Or => Ok(Value::Bool(is_truthy(a) || is_truthy(b))),
         BinOp::Add => match (a, b) {
             (Value::Null, x) | (x, Value::Null) => Ok(x.clone()),
-            (Value::Number(x), Value::Number(y)) => {
-                Ok(num_to_value(x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0)))
-            }
+            (Value::Number(x), Value::Number(y)) => Ok(num_to_value(
+                x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0),
+            )),
             (Value::String(x), Value::String(y)) => Ok(Value::String(format!("{x}{y}"))),
             (Value::Array(x), Value::Array(y)) => {
                 let mut res = x.clone();
@@ -716,9 +716,9 @@ fn eval_binop(op: &BinOp, a: &Value, b: &Value) -> Result<Value, String> {
             _ => Err("Cannot add incompatible JSON types".to_string()),
         },
         BinOp::Sub => match (a, b) {
-            (Value::Number(x), Value::Number(y)) => {
-                Ok(num_to_value(x.as_f64().unwrap_or(0.0) - y.as_f64().unwrap_or(0.0)))
-            }
+            (Value::Number(x), Value::Number(y)) => Ok(num_to_value(
+                x.as_f64().unwrap_or(0.0) - y.as_f64().unwrap_or(0.0),
+            )),
             (Value::Array(x), Value::Array(y)) => {
                 let res: Vec<Value> = x.iter().filter(|item| !y.contains(item)).cloned().collect();
                 Ok(Value::Array(res))
@@ -726,9 +726,9 @@ fn eval_binop(op: &BinOp, a: &Value, b: &Value) -> Result<Value, String> {
             _ => Err("Cannot subtract these JSON types".to_string()),
         },
         BinOp::Mul => match (a, b) {
-            (Value::Number(x), Value::Number(y)) => {
-                Ok(num_to_value(x.as_f64().unwrap_or(0.0) * y.as_f64().unwrap_or(0.0)))
-            }
+            (Value::Number(x), Value::Number(y)) => Ok(num_to_value(
+                x.as_f64().unwrap_or(0.0) * y.as_f64().unwrap_or(0.0),
+            )),
             (Value::String(s), Value::Number(n)) | (Value::Number(n), Value::String(s)) => {
                 let count = n.as_i64().unwrap_or(0).max(0) as usize;
                 if count == 0 {
@@ -980,10 +980,14 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
             Value::Object(m) => {
                 let mut keys: Vec<String> = m.keys().cloned().collect();
                 keys.sort();
-                Ok(vec![Value::Array(keys.into_iter().map(Value::String).collect())])
+                Ok(vec![Value::Array(
+                    keys.into_iter().map(Value::String).collect(),
+                )])
             }
             Value::Array(a) => Ok(vec![Value::Array(
-                (0..a.len()).map(|i| Value::Number(Number::from(i))).collect(),
+                (0..a.len())
+                    .map(|i| Value::Number(Number::from(i)))
+                    .collect(),
             )]),
             _ => Err("`keys` requires object or array".to_string()),
         },
@@ -992,7 +996,9 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
                 m.keys().cloned().map(Value::String).collect(),
             )]),
             Value::Array(a) => Ok(vec![Value::Array(
-                (0..a.len()).map(|i| Value::Number(Number::from(i))).collect(),
+                (0..a.len())
+                    .map(|i| Value::Number(Number::from(i)))
+                    .collect(),
             )]),
             _ => Err("`keys_unsorted` requires object or array".to_string()),
         },
@@ -1025,11 +1031,16 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
             };
             let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
             for item in arr {
-                let k = eval_expr(f, item)?.into_iter().next().unwrap_or(Value::Null);
+                let k = eval_expr(f, item)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null);
                 keyed.push((k, item.clone()));
             }
             keyed.sort_by(|a, b| value_cmp(&a.0, &b.0));
-            Ok(vec![Value::Array(keyed.into_iter().map(|(_, v)| v).collect())])
+            Ok(vec![Value::Array(
+                keyed.into_iter().map(|(_, v)| v).collect(),
+            )])
         }
         "unique" => match input {
             Value::Array(a) => {
@@ -1044,14 +1055,19 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
             _ => Err("`unique` requires array".to_string()),
         },
         "unique_by" => {
-            let f = args.first().ok_or("`unique_by` expects 1 filter argument")?;
+            let f = args
+                .first()
+                .ok_or("`unique_by` expects 1 filter argument")?;
             let Value::Array(arr) = input else {
                 return Err("`unique_by` requires array input".to_string());
             };
             let mut seen = Vec::new();
             let mut out = Vec::new();
             for item in arr {
-                let k = eval_expr(f, item)?.into_iter().next().unwrap_or(Value::Null);
+                let k = eval_expr(f, item)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null);
                 if !seen.contains(&k) {
                     seen.push(k);
                     out.push(item.clone());
@@ -1068,11 +1084,19 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
             _ => Err("`last` requires array".to_string()),
         },
         "min" => match input {
-            Value::Array(a) => Ok(vec![a.iter().min_by(|x, y| value_cmp(x, y)).cloned().unwrap_or(Value::Null)]),
+            Value::Array(a) => Ok(vec![a
+                .iter()
+                .min_by(|x, y| value_cmp(x, y))
+                .cloned()
+                .unwrap_or(Value::Null)]),
             _ => Err("`min` requires array".to_string()),
         },
         "max" => match input {
-            Value::Array(a) => Ok(vec![a.iter().max_by(|x, y| value_cmp(x, y)).cloned().unwrap_or(Value::Null)]),
+            Value::Array(a) => Ok(vec![a
+                .iter()
+                .max_by(|x, y| value_cmp(x, y))
+                .cloned()
+                .unwrap_or(Value::Null)]),
             _ => Err("`max` requires array".to_string()),
         },
         "add" => match input {
@@ -1127,7 +1151,9 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
             Ok(vec![Value::Array(out)])
         }
         "select" => {
-            let cond = args.first().ok_or("`select` requires a condition argument")?;
+            let cond = args
+                .first()
+                .ok_or("`select` requires a condition argument")?;
             let vals = eval_expr(cond, input)?;
             if vals.iter().any(is_truthy) {
                 Ok(vec![input.clone()])
@@ -1195,7 +1221,9 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
                 .collect())
         }
         "startswith" => {
-            let arg = args.first().ok_or("`startswith` requires string argument")?;
+            let arg = args
+                .first()
+                .ok_or("`startswith` requires string argument")?;
             let prefixes = eval_expr(arg, input)?;
             let s = input.as_str().ok_or("`startswith` requires string input")?;
             Ok(prefixes
@@ -1219,7 +1247,10 @@ fn eval_call(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, Str
         "tonumber" => match input {
             Value::Number(_) => Ok(vec![input.clone()]),
             Value::String(s) => {
-                let f: f64 = s.trim().parse().map_err(|_| format!("Cannot parse `{s}` as number"))?;
+                let f: f64 = s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Cannot parse `{s}` as number"))?;
                 Ok(vec![num_to_value(f)])
             }
             _ => Err("`tonumber` requires string or number".to_string()),
@@ -1265,14 +1296,27 @@ mod tests {
             serde_json::json!(["Crimson Honeycrisp", "Golden Cavendish", "Emerald Lime"])
         );
 
-        let filtered = run_jq(".catalog | map(select(.metrics.calories > 50)) | length", &data).unwrap();
+        let filtered = run_jq(
+            ".catalog | map(select(.metrics.calories > 50)) | length",
+            &data,
+        )
+        .unwrap();
         assert_eq!(filtered, serde_json::json!(2));
 
-        let sorted = run_jq(".catalog | sort_by(.metrics.calories) | first | .name", &data).unwrap();
+        let sorted = run_jq(
+            ".catalog | sort_by(.metrics.calories) | first | .name",
+            &data,
+        )
+        .unwrap();
         assert_eq!(sorted, serde_json::json!("Emerald Lime"));
 
-        let big_data = serde_json::json!([{"id": 9007199254740993_i64}, {"id": 9007199254740992_i64}]);
-        let exact = run_jq(". | map(select(.id == 9007199254740993)) | length", &big_data).unwrap();
+        let big_data =
+            serde_json::json!([{"id": 9007199254740993_i64}, {"id": 9007199254740992_i64}]);
+        let exact = run_jq(
+            ". | map(select(.id == 9007199254740993)) | length",
+            &big_data,
+        )
+        .unwrap();
         assert_eq!(exact, serde_json::json!(1));
     }
 }

@@ -280,7 +280,9 @@ struct XmlElementNode {
 impl XmlElementNode {
     fn into_value(self, depth: usize) -> Result<Value, String> {
         if depth > MAX_NESTING_DEPTH {
-            return Err(format!("XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"));
+            return Err(format!(
+                "XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"
+            ));
         }
         if self.children.is_empty() && self.attrs.is_empty() {
             let t = self.text.trim();
@@ -327,16 +329,15 @@ fn parse_xml_to_value(text: &str) -> Result<Value, String> {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 if stack.len() >= MAX_NESTING_DEPTH {
-                    return Err(format!("XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"));
+                    return Err(format!(
+                        "XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"
+                    ));
                 }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let mut attrs = Map::new();
                 for attr in e.attributes() {
                     let attr = attr.map_err(|err| format!("XML attribute error: {err}"))?;
-                    let key = format!(
-                        "${}",
-                        String::from_utf8_lossy(attr.key.as_ref())
-                    );
+                    let key = format!("${}", String::from_utf8_lossy(attr.key.as_ref()));
                     let val_raw = attr
                         .unescape_value()
                         .map_err(|err| format!("XML attribute decode error: {err}"))?;
@@ -354,10 +355,7 @@ fn parse_xml_to_value(text: &str) -> Result<Value, String> {
                 let mut attrs = Map::new();
                 for attr in e.attributes() {
                     let attr = attr.map_err(|err| format!("XML attribute error: {err}"))?;
-                    let key = format!(
-                        "${}",
-                        String::from_utf8_lossy(attr.key.as_ref())
-                    );
+                    let key = format!("${}", String::from_utf8_lossy(attr.key.as_ref()));
                     let val_raw = attr
                         .unescape_value()
                         .map_err(|err| format!("XML attribute decode error: {err}"))?;
@@ -513,7 +511,9 @@ fn write_xml_entry<W: std::io::Write>(
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_NESTING_DEPTH {
-        return Err(format!("XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"));
+        return Err(format!(
+            "XML nesting depth exceeds limit ({MAX_NESTING_DEPTH})"
+        ));
     }
     let tag = sanitize_xml_tag(raw_name);
     match val {
@@ -784,11 +784,7 @@ mod tests {
         assert!(val["sci"].as_f64().unwrap() > 1e49);
 
         // Deeply nested XML past MAX_NESTING_DEPTH returns clean error without crashing
-        let deep_xml = format!(
-            "{}leaf{}",
-            "<a>".repeat(300),
-            "</a>".repeat(300)
-        );
+        let deep_xml = format!("{}leaf{}", "<a>".repeat(300), "</a>".repeat(300));
         let err = content_to_value(&deep_xml, FileFormat::Xml).unwrap_err();
         assert!(err.contains("depth"));
     }

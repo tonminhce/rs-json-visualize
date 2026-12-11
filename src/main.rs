@@ -1,32 +1,60 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_screenshot_arg() -> Option<std::path::PathBuf> {
+struct CliOptions {
+    screenshot_path: Option<std::path::PathBuf>,
+    dark_mode: bool,
+    show_welcome: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_cli_options() -> CliOptions {
+    let mut screenshot_path = None;
+    let mut dark_mode = true;
+    let mut show_welcome = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
         if s == "--screenshot" {
-            return args.next().map(std::path::PathBuf::from);
-        }
-        if let Some(rest) = s.strip_prefix("--screenshot=") {
+            screenshot_path = args.next().map(std::path::PathBuf::from);
+        } else if let Some(rest) = s.strip_prefix("--screenshot=") {
             if !rest.is_empty() {
-                return Some(std::path::PathBuf::from(rest));
+                screenshot_path = Some(std::path::PathBuf::from(rest));
             }
+        } else if s == "--theme" {
+            if let Some(val) = args.next() {
+                if val.to_string_lossy().eq_ignore_ascii_case("light") {
+                    dark_mode = false;
+                }
+            }
+        } else if let Some(rest) = s.strip_prefix("--theme=") {
+            if rest.eq_ignore_ascii_case("light") {
+                dark_mode = false;
+            }
+        } else if s == "--welcome" {
+            show_welcome = true;
         }
     }
-    None
+    CliOptions {
+        screenshot_path,
+        dark_mode,
+        show_welcome,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     use eframe::egui;
-    use rs_json_visualize_core::app::JsonGraphApp;
+    use rs_json_visualize_core::{
+        app::{AppMode, JsonGraphApp},
+        theme,
+    };
 
-    let screenshot_path = parse_screenshot_arg();
-    let is_screenshot = screenshot_path.is_some();
+    let cli = parse_cli_options();
+    let is_screenshot = cli.screenshot_path.is_some();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("rs-json-visualize")
+        .with_title("RS JSON Visualize")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([720.0, 480.0]);
 
@@ -60,7 +88,16 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "rs-json-visualize",
         options,
-        Box::new(move |_cc| Ok(Box::new(JsonGraphApp::new(screenshot_path)))),
+        Box::new(move |cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(JsonGraphApp::new_with_options(
+                AppMode::Editor,
+                cli.screenshot_path,
+                None,
+                cli.dark_mode,
+                cli.show_welcome,
+            )))
+        }),
     )
 }
 

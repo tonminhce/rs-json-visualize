@@ -38,7 +38,8 @@ fn fill_rounded_square(img: &mut RgbaImage, rad: f32, col: [u8; 4], border: [u8;
             let cx = x as f32 + 0.5 - half;
             let qx = cx.abs() - inner;
             let qy = cy.abs() - inner;
-            let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+            let dist =
+                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
             let fill_cov = (0.5 - dist).clamp(0.0, 1.0);
             if fill_cov > 0.0 {
                 blend(img, x, y, col, fill_cov);
@@ -93,25 +94,49 @@ fn render_icon(size: u32) -> RgbaImage {
     let mut img = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
     let s = size as f32;
 
+    // Precision Graphite dark surface (#191A1D) + hairline border (#34373D)
     fill_rounded_square(
         &mut img,
-        s * 0.22,
-        [24, 26, 32, 255],
-        [59, 130, 246, 110],
+        s * 0.21,
+        [0x19, 0x1A, 0x1D, 255],
+        [0x41, 0x45, 0x4E, 210],
     );
 
-    let p_root = (s * 0.27, s * 0.50);
-    let p_top = (s * 0.72, s * 0.29);
-    let p_bot = (s * 0.72, s * 0.71);
+    let p_root = (s * 0.28, s * 0.50);
+    let p_top = (s * 0.72, s * 0.30);
+    let p_bot = (s * 0.72, s * 0.70);
 
-    let line_w = (s * 0.105).max(1.5);
-    draw_segment(&mut img, p_root.0, p_root.1, p_top.0, p_top.1, line_w, [148, 163, 184, 240]);
-    draw_segment(&mut img, p_root.0, p_root.1, p_bot.0, p_bot.1, line_w, [148, 163, 184, 240]);
+    let line_w = (s * 0.095).max(1.4);
+    draw_segment(
+        &mut img,
+        p_root.0,
+        p_root.1,
+        p_top.0,
+        p_top.1,
+        line_w,
+        [0x6E, 0x73, 0x80, 255],
+    );
+    draw_segment(
+        &mut img,
+        p_root.0,
+        p_root.1,
+        p_bot.0,
+        p_bot.1,
+        line_w,
+        [0x6E, 0x73, 0x80, 255],
+    );
 
-    let r_node = (s * 0.145).max(2.1);
-    draw_circle(&mut img, p_root.0, p_root.1, r_node, [59, 130, 246, 255]);
-    draw_circle(&mut img, p_top.0, p_top.1, r_node, [74, 222, 128, 255]);
-    draw_circle(&mut img, p_bot.0, p_bot.1, r_node, [56, 189, 248, 255]);
+    let r_node = (s * 0.14).max(2.0);
+    // Semantic Precision Graphite node accents: periwinkle (#AABAF1), sage (#86B99A), ochre (#D3B285)
+    draw_circle(
+        &mut img,
+        p_root.0,
+        p_root.1,
+        r_node,
+        [0xAA, 0xBA, 0xF1, 255],
+    );
+    draw_circle(&mut img, p_top.0, p_top.1, r_node, [0x86, 0xB9, 0x9A, 255]);
+    draw_circle(&mut img, p_bot.0, p_bot.1, r_node, [0xD3, 0xB2, 0x85, 255]);
 
     img
 }

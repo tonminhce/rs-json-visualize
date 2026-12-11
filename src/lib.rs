@@ -2,6 +2,7 @@ pub mod app;
 pub mod export;
 pub mod formats;
 pub mod graph;
+pub mod motion;
 pub mod platform;
 pub mod theme;
 pub mod tools;
@@ -200,18 +201,18 @@ mod web_entry {
                 canvas,
                 web_options,
                 Box::new(move |cc| {
+                    crate::theme::install_fonts(&cc.egui_ctx);
                     let ctx_for_msg = cc.egui_ctx.clone();
                     let tx_for_msg = tx.clone();
 
                     if let Some(win) = web_sys::window() {
-                        let on_message = Closure::<dyn FnMut(MessageEvent)>::new(
-                            move |ev: MessageEvent| {
+                        let on_message =
+                            Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
                                 if let Some(upd) = parse_message_update(&ev.data()) {
                                     let _ = tx_for_msg.send(upd);
                                     ctx_for_msg.request_repaint();
                                 }
-                            },
-                        );
+                            });
                         let _ = win.add_event_listener_with_callback(
                             "message",
                             on_message.as_ref().unchecked_ref(),

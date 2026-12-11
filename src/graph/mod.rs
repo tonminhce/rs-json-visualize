@@ -1,7 +1,7 @@
 pub mod layout;
 pub mod parser;
 
-use eframe::egui::Color32;
+use eframe::egui::{Color32, Rect};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -65,9 +65,7 @@ pub fn collect_root_collapse_paths(root: &Value) -> Vec<Vec<PathSegment>> {
                     Value::Object(m) if !m.is_empty() => {
                         out.push(vec![PathSegment::Key(k.clone())])
                     }
-                    Value::Array(a) if !a.is_empty() => {
-                        out.push(vec![PathSegment::Key(k.clone())])
-                    }
+                    Value::Array(a) if !a.is_empty() => out.push(vec![PathSegment::Key(k.clone())]),
                     _ => {}
                 }
             }
@@ -141,11 +139,40 @@ pub struct NodeData {
     pub id: usize,
     pub parent_id: Option<usize>,
     pub depth: usize,
+    pub title: String,
+    pub has_collapse_gutter: bool,
+    pub key_col_width: f32,
     pub rows: Vec<NodeRow>,
     pub is_single_value: bool,
     pub width: f32,
     pub height: f32,
     pub path: Vec<PathSegment>,
+}
+
+impl NodeData {
+    #[inline]
+    pub fn has_header(&self) -> bool {
+        !self.is_single_value
+    }
+
+    #[inline]
+    pub fn row_top_y(&self, rect: Rect, row_idx: usize) -> f32 {
+        let header_off = if self.has_header() {
+            parser::HEADER_HEIGHT
+        } else {
+            0.0
+        };
+        rect.min.y + header_off + (row_idx as f32) * parser::ROW_HEIGHT
+    }
+
+    #[inline]
+    pub fn row_center_y(&self, rect: Rect, row_idx: usize) -> f32 {
+        if self.is_single_value {
+            rect.center().y
+        } else {
+            self.row_top_y(rect, row_idx) + parser::ROW_HEIGHT * 0.5
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

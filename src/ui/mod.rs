@@ -1,6 +1,11 @@
 pub mod code_editor;
+pub mod command_palette;
+pub mod components;
 pub mod graph_view;
 pub mod icons;
+pub mod inspector;
 pub mod modals;
+pub mod status_bar;
 pub mod top_bar;
 pub mod tree_view;
+pub mod welcome;

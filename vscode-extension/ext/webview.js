@@ -59,8 +59,8 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #141414;
-      color: #dce5e7;
+      background: #111214;
+      color: #90949f;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     canvas#rs_json_canvas {
@@ -77,41 +77,64 @@ function createWebviewPanel(context, title = "RS JSON Visualize") {
       align-items: center;
       justify-content: center;
       gap: 10px;
-      background: #141414;
+      background: #111214;
       z-index: 20;
-      transition: opacity 150ms ease;
+      transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
     }
     #rs_json_loader.hidden {
       opacity: 0;
       pointer-events: none;
     }
-    .spinner {
-      width: 28px;
-      height: 28px;
-      border: 3px solid rgba(59, 130, 246, 0.25);
-      border-top-color: #3b82f6;
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
+    .mark-box {
+      width: 48px;
+      height: 40px;
+      border-radius: 6px;
+      background: #191a1d;
+      border: 1px solid #34373d;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
-    @keyframes spin {
-      to { transform: rotate(360deg); }
+    .edge-line {
+      stroke-dasharray: 24;
+      stroke-dashoffset: 24;
+      animation: draw-line 750ms cubic-bezier(0.16, 1, 0.3, 1) infinite alternate;
+    }
+    @keyframes draw-line {
+      to { stroke-dashoffset: 0; }
+    }
+    #rs_json_status {
+      font-size: 12px;
+      letter-spacing: 0.01em;
     }
     #rs_json_error {
       display: none;
       max-width: 440px;
-      padding: 14px 18px;
-      border-radius: 8px;
-      background: #2b1818;
-      border: 1px solid #ef4444;
-      color: #fecaca;
-      font-size: 13px;
+      padding: 12px 16px;
+      border-radius: 6px;
+      background: rgba(223, 133, 133, 0.12);
+      border: 1px solid #df8585;
+      color: #df8585;
+      font-size: 12.5px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #rs_json_loader { transition: none; }
+      .edge-line { animation: none; stroke-dashoffset: 0; }
     }
   </style>
 </head>
 <body>
   <div id="rs_json_loader">
-    <div class="spinner"></div>
-    <div id="rs_json_status">Loading RS JSON Visualize...</div>
+    <div class="mark-box" aria-hidden="true">
+      <svg width="26" height="22" viewBox="0 0 26 22" fill="none">
+        <line class="edge-line" x1="6" y1="11" x2="20" y2="5" stroke="#41454e" stroke-width="1.6" stroke-linecap="round"/>
+        <line class="edge-line" x1="6" y1="11" x2="20" y2="17" stroke="#41454e" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="6" cy="11" r="2.6" fill="#aabaf1"/>
+        <circle cx="20" cy="5" r="2.3" fill="#86b99a"/>
+        <circle cx="20" cy="17" r="2.3" fill="#d3b285"/>
+      </svg>
+    </div>
+    <div id="rs_json_status">Initializing RS JSON Visualize...</div>
     <div id="rs_json_error"></div>
   </div>
   <canvas id="rs_json_canvas"></canvas>

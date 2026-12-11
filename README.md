@@ -1,19 +1,20 @@
 # rs-json-visualize
 
-High-performance full-suite data visualization application written in **Rust** (`eframe` / `egui` + WebAssembly), featuring an interactive graph canvas, tree view, syntax-highlighted editor, multi-format transforms (`JSON`, `JSONC`, `YAML`, `XML`, `CSV`), `jq` & `JSONPath` queries, `JSON Schema` validation, and 6-language type generation.
+High-performance full-suite data visualization application written in **Rust** (`eframe` / `egui` + WebAssembly), designed with the **Precision Graphite** visual system and local **Geist / Geist Mono** typography.
 
 All targets share the exact same Rust engine (`src/`):
 
 - **Native Desktop App**: Cross-platform native binary (`cargo run --release`)
 - **Web App & Embeddable Widget** (`web/`): Compiled to WebAssembly (`index.html` full editor & `widget.html` embeddable widget)
-- **Chrome Extension** (`chrome-extension/`): Manifest V3 extension (auto-detects JSON pages with a `Raw | Graph` toggle + toolbar Editor tab)
+- **Chrome Extension** (`chrome-extension/`): Manifest V3 extension (auto-detects JSON pages with a persistent `Raw | Graph` segmented toggle + toolbar Editor tab)
 - **VS Code Extension** (`vscode-extension/`): Live interactive side-panel preview for `.json`, `.jsonc`, `.yaml`, `.yml`, `.xml`, and `.csv`
 
 ## Highlights
 
-- **O(visible) Graph Layout & Frustum Culling**: Uniform `512px` spatial hash grid (`SpatialIndex`), zero-allocation frame culling, smooth logarithmic zoom (`min_zoom` scales dynamically to huge graphs), and level-of-detail (LOD) rendering.
+- **Precision Graphite Design System**: Semantic light/dark surface tokens (`src/theme.rs`), bundled OFL Geist Sans & Geist Mono fonts (`assets/fonts/`), clickable breadcrumb navigation, contextual right-hand Inspector Drawer (`Ctrl+I`), and `Ctrl+K` Command Palette.
+- **O(visible) Graph Layout & Frustum Culling**: Uniform `512px` spatial hash grid (`SpatialIndex`), zero-allocation frame culling, dynamic `min_zoom`, LOD rendering with hysteresis, and ancestor/descendant lineage emphasis.
 - **No Node-Limit Paywall**: Supports configurable auto-collapse thresholds (`500`, `1500`, `5000`, `15000`, or `Off`) for multi-thousand-node graphs.
-- **Depth-Safe Iterative Parser**: Handles deeply nested data (`500+` nesting levels) without call-stack overflow.
+- **Restrained Motion & Reduced Motion Support**: Time-based exponential camera damping, non-blocking LoopForge-inspired structural brand intro (`--welcome` / Replay Welcome Intro), zero idle animation repaints, and full Reduced Motion support.
 - **Self-Contained Exports**: Export Full Graph or Current Viewport as pure vector SVG, antialiased 1x/2x PNG, or JPEG.
 - **Query & Schema Tools**: Built-in `jq`, `JSONPath` (with filters and recursive descent), `JSON Schema` validator (`Draft-04`/`07`/`2020-12` + `$ref`), and TypeScript / Go / Rust / Kotlin / JSON Schema generators.
 

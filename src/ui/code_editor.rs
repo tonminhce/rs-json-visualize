@@ -1,211 +1,126 @@
 use crate::app::{EditorGalleyCache, JsonGraphApp};
 use crate::formats::FileFormat;
-use crate::theme::ThemePalette;
-use crate::ui::icons::{self, Icon};
-use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat, Vec2};
+use crate::motion::{self, lerp_color};
+use crate::theme::{ThemePalette, Tokens};
+use crate::ui::{
+    components,
+    icons::{self, Icon},
+};
+use eframe::egui::{
+    self, text::LayoutJob, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextFormat, Vec2,
+};
 
 pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
+    let available = ctx.screen_rect().width();
+    let max_side = (available * 0.55).max(260.0);
+    let default_w = available.clamp(280.0, 420.0).min(max_side);
+
     egui::SidePanel::left("code_editor_panel")
         .resizable(true)
-        .default_width(430.0)
-        .width_range(280.0..=780.0)
-        .frame(egui::Frame::NONE.fill(palette.editor_bg))
+        .default_width(default_w)
+        .width_range(240.0..=max_side)
+        .frame(egui::Frame::NONE.fill(palette.surface))
         .show(ctx, |ui| {
-            // Top bar inside left editor panel
-            egui::Frame::NONE
-                .fill(palette.toolbar_bg)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if icons::icon_button(
-                            ui,
-                            Icon::PanelLeftClose,
-                            15.0,
-                            palette.interactive_normal,
-                            palette.interactive_hover,
-                            None,
-                            "Collapse code editor",
-                        )
-                        .clicked()
-                        {
-                            app.editor_collapsed = true;
-                            app.needs_fit_on_next_rect = true;
-                        }
+            let panel_rect = ui.max_rect();
 
-                        // Status badge (Valid / Syntax Error / Schema Errors)
-                        let has_syntax_err = app.parse_error.is_some();
-                        let has_schema_err = !app.schema_errors.is_empty();
-                        if has_syntax_err || has_schema_err {
-                            let (badge_rect, badge_resp) =
-                                ui.allocate_exact_size(Vec2::new(66.0, 24.0), egui::Sense::hover());
-                            let painter = ui.painter();
-                            icons::draw_icon(
-                                painter,
-                                egui::Rect::from_min_size(
-                                    badge_rect.min + Vec2::new(2.0, 4.0),
-                                    Vec2::splat(15.0),
-                                ),
-                                Icon::ErrorCircle,
-                                palette.text_danger,
-                            );
-                            painter.text(
-                                badge_rect.min + Vec2::new(22.0, 12.0),
-                                egui::Align2::LEFT_CENTER,
-                                "Invalid",
-                                FontId::proportional(12.0),
-                                palette.text_danger,
-                            );
-                            badge_resp.on_hover_ui(|ui| {
-                                ui.set_max_width(360.0);
-                                if let Some(err) = &app.parse_error {
-                                    ui.colored_label(palette.text_danger, err);
-                                }
-                                for se in app.schema_errors.iter().take(6) {
-                                    ui.colored_label(
-                                        palette.text_danger,
-                                        format!("{}: {}", se.path, se.message),
-                                    );
-                                }
-                            });
-                        } else {
-                            let (badge_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(58.0, 24.0), egui::Sense::hover());
-                            let painter = ui.painter();
-                            icons::draw_icon(
-                                painter,
-                                egui::Rect::from_min_size(
-                                    badge_rect.min + Vec2::new(2.0, 4.0),
-                                    Vec2::splat(15.0),
-                                ),
-                                Icon::CheckCircle,
-                                palette.text_positive,
-                            );
-                            painter.text(
-                                badge_rect.min + Vec2::new(22.0, 12.0),
-                                egui::Align2::LEFT_CENTER,
-                                "Valid",
-                                FontId::proportional(12.0),
-                                palette.interactive_normal,
-                            );
-                        }
+            let line_hint = app.editor_cursor_line.map(|ln| format!("Ln {}", ln + 1));
+            components::panel_header(ui, "Source", line_hint.as_deref(), palette, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
 
-                        // Live Transform toggle
-                        let live_color = if app.live_transform {
-                            palette.interactive_hover
-                        } else {
-                            palette.interactive_normal
-                        };
-                        let live_btn_bg = if app.live_transform {
-                            Color32::from_rgba_unmultiplied(59, 130, 246, 35)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let (live_rect, live_resp) =
-                            ui.allocate_exact_size(Vec2::new(112.0, 24.0), egui::Sense::click());
-                        if live_resp.hovered() || app.live_transform {
-                            ui.painter().rect_filled(
-                                live_rect,
-                                egui::CornerRadius::same(6),
-                                if live_resp.hovered() {
-                                    Color32::from_rgba_unmultiplied(128, 128, 128, 32)
-                                } else {
-                                    live_btn_bg
-                                },
+                if components::icon_button(
+                    ui,
+                    Icon::PanelLeftClose,
+                    Tokens::ICON_XS,
+                    false,
+                    true,
+                    palette,
+                    app.reduced_motion,
+                    "Collapse source editor",
+                )
+                .clicked()
+                {
+                    app.editor_collapsed = true;
+                    app.needs_fit_on_next_rect = true;
+                }
+
+                if !app.live_transform
+                    && components::icon_button(
+                        ui,
+                        Icon::Play,
+                        Tokens::ICON_XS,
+                        false,
+                        true,
+                        palette,
+                        app.reduced_motion,
+                        "Apply changes to graph",
+                    )
+                    .clicked()
+                {
+                    app.reparse_and_relayout(false);
+                }
+
+                if components::icon_button(
+                    ui,
+                    Icon::Format,
+                    Tokens::ICON_XS,
+                    false,
+                    true,
+                    palette,
+                    app.reduced_motion,
+                    "Format document",
+                )
+                .clicked()
+                {
+                    app.format_document(true);
+                }
+
+                if components::toolbar_button(
+                    ui,
+                    Some(Icon::Sync),
+                    "Live",
+                    app.live_transform,
+                    palette,
+                    app.reduced_motion,
+                    Some("Automatically sync edits to graph"),
+                )
+                .clicked()
+                {
+                    app.live_transform = !app.live_transform;
+                    if app.live_transform {
+                        app.reparse_and_relayout(false);
+                    }
+                }
+            });
+
+            // Inline syntax error banner (never overlaps editor lines)
+            if let Some(err) = &app.parse_error {
+                egui::Frame::NONE
+                    .fill(palette.error_subtle)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                            icons::draw_icon(ui.painter(), ir, Icon::ErrorCircle, palette.error);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(Tokens::FONT_META))
+                                    .color(palette.error),
                             );
-                        }
-                        icons::draw_icon(
-                            ui.painter(),
-                            egui::Rect::from_min_size(
-                                live_rect.min + Vec2::new(5.0, 4.5),
-                                Vec2::splat(15.0),
-                            ),
-                            Icon::Sync,
-                            live_color,
-                        );
-                        ui.painter().text(
-                            live_rect.min + Vec2::new(24.0, 12.0),
-                            egui::Align2::LEFT_CENTER,
-                            "Live Transform",
-                            FontId::proportional(12.0),
-                            live_color,
-                        );
-                        if live_resp
-                            .on_hover_text("Automatically update graph as you type")
-                            .clicked()
-                        {
-                            app.live_transform = !app.live_transform;
-                            if app.live_transform {
-                                app.reparse_and_relayout(false);
-                            }
-                        }
-
-                        if !app.live_transform {
-                            if icons::icon_button(
-                                ui,
-                                Icon::Play,
-                                14.0,
-                                palette.text_positive,
-                                palette.interactive_hover,
-                                None,
-                                "Apply edits to graph",
-                            )
-                            .clicked()
-                            {
-                                app.reparse_and_relayout(false);
-                            }
-                        }
-
-                        if icons::icon_button(
-                            ui,
-                            Icon::Format,
-                            14.0,
-                            palette.interactive_normal,
-                            palette.interactive_hover,
-                            None,
-                            "Format document",
-                        )
-                        .clicked()
-                        {
-                            app.format_document(true);
-                        }
-
-                        // Right: Format selector dropdown
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("format_selector")
-                                .width(72.0)
-                                .selected_text(app.format.label())
-                                .show_ui(ui, |ui| {
-                                    for fmt in FileFormat::ALL {
-                                        if ui
-                                            .selectable_label(app.format == fmt, fmt.label())
-                                            .clicked()
-                                        {
-                                            app.convert_format(fmt);
-                                        }
-                                    }
-                                });
                         });
                     });
-                });
-
-            let sep_rect = ui.available_rect_before_wrap();
-            ui.painter().line_segment(
-                [
-                    egui::pos2(sep_rect.min.x, sep_rect.min.y),
-                    egui::pos2(sep_rect.max.x, sep_rect.min.y),
-                ],
-                Stroke::new(1.0_f32, palette.toolbar_border),
-            );
+                components::divider_h(ui, palette);
+            }
 
             // Virtualized line-number gutter + cached syntax-highlighted TextEdit
             let line_count = app.cached_line_count.max(1);
             let digits = line_count.to_string().len().max(2);
-            let gutter_width = (digits as f32) * 8.5 + 16.0;
+            let gutter_width = (digits as f32) * 8.2 + 18.0;
             let format = app.format;
             let dark_mode = app.dark_mode;
             let palette_clone = palette.clone();
-            let mono_font = FontId::monospace(13.0);
-            let row_h = ui.fonts(|f| f.row_height(&mono_font)).max(14.0);
+            let mono_font = FontId::monospace(Tokens::FONT_BODY);
+            let row_h = ui.fonts(|f| f.row_height(&mono_font)).max(16.0);
+            let active_line = app.editor_cursor_line;
             let mut galley_cache = app.editor_galley_cache.take();
 
             egui::ScrollArea::both()
@@ -213,14 +128,19 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        // Virtualized line-number gutter (paints only lines intersecting clip_rect)
-                        let total_h = (line_count as f32 * row_h + 16.0).max(ui.available_height());
-                        let (_, gutter_rect) =
-                            ui.allocate_space(Vec2::new(gutter_width, total_h));
+                        let total_h = (line_count as f32 * row_h + 24.0).max(ui.available_height());
+                        let (_, gutter_rect) = ui.allocate_space(Vec2::new(gutter_width, total_h));
                         ui.painter().rect_filled(
                             gutter_rect,
                             egui::CornerRadius::ZERO,
-                            palette.gutter_bg,
+                            palette.canvas,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(gutter_rect.max.x, gutter_rect.min.y),
+                                Pos2::new(gutter_rect.max.x, gutter_rect.max.y),
+                            ],
+                            Stroke::new(1.0_f32, palette.border_subtle),
                         );
 
                         let clip = ui.clip_rect();
@@ -231,13 +151,28 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                         let gutter_painter = ui.painter_at(gutter_rect);
                         for idx in first_line..last_line {
                             let y = gutter_rect.min.y + 8.0 + (idx as f32) * row_h;
+                            let is_cur = active_line == Some(idx);
+                            if is_cur {
+                                gutter_painter.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(gutter_rect.min.x, y),
+                                        Vec2::new(gutter_width - 1.0, row_h),
+                                    ),
+                                    egui::CornerRadius::ZERO,
+                                    palette.surface_hover,
+                                );
+                            }
                             let num_str = format!("{:>digits$}", idx + 1);
                             gutter_painter.text(
-                                egui::pos2(gutter_rect.min.x + 8.0, y),
-                                egui::Align2::LEFT_TOP,
+                                egui::pos2(gutter_rect.max.x - 8.0, y),
+                                egui::Align2::RIGHT_TOP,
                                 num_str,
                                 mono_font.clone(),
-                                palette.gutter_text,
+                                if is_cur {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
                             );
                         }
 
@@ -265,20 +200,42 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                         };
 
                         let prev_len = app.text.len();
-                        let edit_resp = ui.add_sized(
-                            Vec2::new(
-                                ui.available_width().max(640.0),
-                                ui.available_height().max(400.0),
-                            ),
-                            egui::TextEdit::multiline(&mut app.text)
-                                .code_editor()
-                                .frame(false)
-                                .margin(egui::Margin::symmetric(8, 8))
-                                .desired_width(f32::INFINITY)
-                                .layouter(&mut layouter),
-                        );
+                        let code_w = ui.available_width().max(520.0);
+                        let code_h = ui.available_height().max(400.0);
 
-                        if edit_resp.changed() {
+                        // Subtle active-line indicator behind TextEdit
+                        if let Some(cur_ln) = active_line {
+                            let cursor_y = gutter_rect.min.y + 8.0 + (cur_ln as f32) * row_h;
+                            let band_rect = Rect::from_min_size(
+                                Pos2::new(gutter_rect.max.x + 1.0, cursor_y),
+                                Vec2::new(code_w, row_h),
+                            );
+                            let band_col = Color32::from_rgba_unmultiplied(
+                                palette.surface_hover.r(),
+                                palette.surface_hover.g(),
+                                palette.surface_hover.b(),
+                                if dark_mode { 115 } else { 150 },
+                            );
+                            ui.painter()
+                                .rect_filled(band_rect, egui::CornerRadius::ZERO, band_col);
+                        }
+
+                        let output = egui::TextEdit::multiline(&mut app.text)
+                            .code_editor()
+                            .frame(false)
+                            .margin(egui::Margin::symmetric(8, 8))
+                            .desired_width(f32::INFINITY)
+                            .min_size(Vec2::new(code_w, code_h))
+                            .layouter(&mut layouter)
+                            .show(ui);
+
+                        if output.response.has_focus() {
+                            if let Some(cr) = output.cursor_range {
+                                app.editor_cursor_line = Some(cr.primary.rcursor.row);
+                            }
+                        }
+
+                        if output.response.changed() {
                             app.on_text_edited();
                             if app.text.len() != prev_len {
                                 app.push_undo_snapshot(false);
@@ -289,49 +246,49 @@ pub fn show(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette)
                 });
 
             app.editor_galley_cache = galley_cache;
+
+            // Crisp right border dividing editor from central workspace
+            ui.painter().line_segment(
+                [panel_rect.right_top(), panel_rect.right_bottom()],
+                Stroke::new(1.0_f32, palette.border_subtle),
+            );
         });
 }
 
 pub fn show_reopen_tab(app: &mut JsonGraphApp, ctx: &egui::Context, palette: &ThemePalette) {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("reopen_editor_tab"))
-        .fixed_pos(egui::pos2(0.0, screen.center().y - 52.0))
+        .fixed_pos(Pos2::new(0.0, screen.center().y - 38.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 104.0), egui::Sense::click());
-            let bg = if palette.dark {
-                if resp.hovered() {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgb(0xE8, 0xE8, 0xE8)
-                }
-            } else if resp.hovered() {
-                Color32::from_rgb(0x33, 0x33, 0x33)
-            } else {
-                Color32::from_rgb(0x1C, 0x1C, 0x1E)
-            };
-            let fg = if palette.dark {
-                Color32::from_rgb(0x1C, 0x1C, 0x1E)
-            } else {
-                Color32::WHITE
-            };
-            ui.painter().rect_filled(
-                rect,
-                egui::CornerRadius {
-                    nw: 0,
-                    sw: 0,
-                    ne: 8,
-                    se: 8,
-                },
-                bg,
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 76.0), Sense::click());
+            let hover_t = motion::animate_t(
+                ctx,
+                resp.id.with("reopen_hover"),
+                resp.hovered(),
+                Tokens::DUR_HOVER,
+                app.reduced_motion,
             );
+            let bg = lerp_color(palette.surface_elevated, palette.surface_hover, hover_t);
+            let border = lerp_color(palette.border_default, palette.border_strong, hover_t);
+            let fg = lerp_color(palette.text_secondary, palette.text_primary, hover_t);
+
+            let cr = egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: Tokens::RADIUS_MD,
+                se: Tokens::RADIUS_MD,
+            };
+            ui.painter().rect_filled(rect, cr, bg);
+            ui.painter()
+                .rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
             icons::draw_icon(
                 ui.painter(),
-                egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                Rect::from_center_size(rect.center(), Vec2::splat(Tokens::ICON_XS)),
                 Icon::ChevronsRight,
                 fg,
             );
-            if resp.on_hover_text("Open code editor").clicked() {
+            if resp.on_hover_text("Expand Source Editor").clicked() {
                 app.editor_collapsed = false;
                 app.needs_fit_on_next_rect = true;
             }
@@ -344,13 +301,13 @@ pub fn build_syntax_job(
     palette: &ThemePalette,
     wrap_width: f32,
 ) -> LayoutJob {
-    let font = FontId::monospace(13.0);
+    let font = FontId::monospace(Tokens::FONT_BODY);
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
 
-    // For large files (> 64 KB), skip per-token layout spans so typing & scrolling stay 60 FPS.
+    // For large files (> 64 KB), skip per-token spans so editing & scrolling stay 60 FPS.
     if text.len() > 64_000 {
-        job.append(text, 0.0, TextFormat::simple(font, palette.node_text));
+        job.append(text, 0.0, TextFormat::simple(font, palette.text_primary));
         return job;
     }
 
@@ -375,18 +332,6 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
     let len = bytes.len();
     let mut i = 0;
 
-    let comment_col = if palette.dark {
-        Color32::from_rgb(0x6A, 0x99, 0x55)
-    } else {
-        Color32::from_rgb(0x00, 0x80, 0x00)
-    };
-    let str_col = if palette.dark {
-        Color32::from_rgb(0xCE, 0x91, 0x78)
-    } else {
-        Color32::from_rgb(0xA3, 0x15, 0x15)
-    };
-    let punct_col = palette.interactive_normal;
-
     while i < len {
         let b = bytes[i];
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
@@ -394,7 +339,7 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push_span(job, &text[start..i], font, comment_col);
+            push_span(job, &text[start..i], font, palette.syn_comment);
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
@@ -404,7 +349,7 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
                 i += 1;
             }
             i = (i + 2).min(len);
-            push_span(job, &text[start..i], font, comment_col);
+            push_span(job, &text[start..i], font, palette.syn_comment);
             continue;
         }
         if b == b'"' {
@@ -430,7 +375,11 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
                 job,
                 &text[start..i],
                 font,
-                if is_key { palette.node_key } else { str_col },
+                if is_key {
+                    palette.syn_key
+                } else {
+                    palette.syn_string
+                },
             );
             continue;
         }
@@ -447,21 +396,21 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
             {
                 i += 1;
             }
-            push_span(job, &text[start..i], font, palette.node_integer);
+            push_span(job, &text[start..i], font, palette.syn_number);
             continue;
         }
         if text[i..].starts_with("true") {
-            push_span(job, "true", font, palette.node_bool_true);
+            push_span(job, "true", font, palette.syn_bool);
             i += 4;
             continue;
         }
         if text[i..].starts_with("false") {
-            push_span(job, "false", font, palette.node_bool_false);
+            push_span(job, "false", font, palette.syn_bool);
             i += 5;
             continue;
         }
         if text[i..].starts_with("null") {
-            push_span(job, "null", font, palette.node_null);
+            push_span(job, "null", font, palette.syn_null);
             i += 4;
             continue;
         }
@@ -470,44 +419,41 @@ fn highlight_json(text: &str, font: &FontId, palette: &ThemePalette, job: &mut L
         let ch = text[i..].chars().next().unwrap();
         i += ch.len_utf8();
         let col = if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            punct_col
+            palette.syn_punct
         } else {
-            palette.node_text
+            palette.text_primary
         };
         push_span(job, &text[start..i], font, col);
     }
 }
 
 fn highlight_yaml(text: &str, font: &FontId, palette: &ThemePalette, job: &mut LayoutJob) {
-    let comment_col = Color32::from_rgb(0x6A, 0x99, 0x55);
     for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
-            push_span(job, "\n", font, palette.node_text);
+            push_span(job, "\n", font, palette.text_primary);
         }
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
-            push_span(job, line, font, comment_col);
+            push_span(job, line, font, palette.syn_comment);
             continue;
         }
         if let Some(colon) = line.find(':') {
             let key_part = &line[..=colon];
             let val_part = &line[colon + 1..];
-            push_span(job, key_part, font, palette.node_key);
+            push_span(job, key_part, font, palette.syn_key);
             let vt = val_part.trim();
-            let vcol = if vt == "true" {
-                palette.node_bool_true
-            } else if vt == "false" {
-                palette.node_bool_false
+            let vcol = if vt == "true" || vt == "false" {
+                palette.syn_bool
             } else if vt == "null" || vt == "~" {
-                palette.node_null
+                palette.syn_null
             } else if vt.parse::<f64>().is_ok() {
-                palette.node_integer
+                palette.syn_number
             } else {
-                palette.node_value
+                palette.syn_string
             };
             push_span(job, val_part, font, vcol);
         } else {
-            push_span(job, line, font, palette.node_value);
+            push_span(job, line, font, palette.syn_string);
         }
     }
 }
@@ -525,13 +471,13 @@ fn highlight_xml(text: &str, font: &FontId, palette: &ThemePalette, job: &mut La
             if i < len {
                 i += 1;
             }
-            push_span(job, &text[start..i], font, palette.node_key);
+            push_span(job, &text[start..i], font, palette.syn_key);
         } else {
             let start = i;
             while i < len && bytes[i] != b'<' {
                 i += 1;
             }
-            push_span(job, &text[start..i], font, palette.node_value);
+            push_span(job, &text[start..i], font, palette.syn_string);
         }
     }
 }
@@ -539,12 +485,12 @@ fn highlight_xml(text: &str, font: &FontId, palette: &ThemePalette, job: &mut La
 fn highlight_csv(text: &str, font: &FontId, palette: &ThemePalette, job: &mut LayoutJob) {
     for (line_idx, line) in text.split('\n').enumerate() {
         if line_idx > 0 {
-            push_span(job, "\n", font, palette.node_text);
+            push_span(job, "\n", font, palette.text_primary);
         }
         let col = if line_idx == 0 {
-            palette.node_key
+            palette.syn_key
         } else {
-            palette.node_value
+            palette.syn_string
         };
         push_span(job, line, font, col);
     }

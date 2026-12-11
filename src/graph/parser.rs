@@ -4,14 +4,18 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-pub const ROW_HEIGHT: f32 = 30.0;
-pub const SINGLE_HEIGHT: f32 = 36.0;
-const COLLAPSE_BUTTON_WIDTH: f32 = 22.0;
-const COLOR_PREVIEW_WIDTH: f32 = 18.0;
-const CHAR_WIDTH_MONO: f32 = 7.75;
-const NODE_MIN_WIDTH: f32 = 48.0;
+pub const HEADER_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 25.0;
+pub const SINGLE_HEIGHT: f32 = 30.0;
+pub const NODE_PAD_X: f32 = 12.0;
+pub const COLLAPSE_GUTTER_WIDTH: f32 = 18.0;
+pub const COLOR_PREVIEW_WIDTH: f32 = 18.0;
+pub const CHAR_WIDTH_MONO: f32 = 7.9;
+pub const KEY_VALUE_GAP: f32 = 16.0;
+const CHAR_WIDTH_PROP: f32 = 7.0;
+const NODE_MIN_WIDTH: f32 = 72.0;
 const NODE_MAX_WIDTH: f32 = 680.0;
-const HORIZONTAL_PADDING: f32 = 26.0;
+const MAX_ALIGNED_KEY_COL: f32 = 180.0;
 
 pub fn parse_color_swatch(s: &str) -> Option<Color32> {
     let trimmed = s.trim();
@@ -113,28 +117,89 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn compute_node_size(rows: &[NodeRow], is_single_value: bool) -> (f32, f32) {
+pub fn derive_node_title(path: &[PathSegment]) -> String {
+    if path.is_empty() {
+        return "root".to_string();
+    }
+    match path.last() {
+        Some(PathSegment::Key(k)) => truncate_chars(k, 28),
+        Some(PathSegment::Index(i)) => {
+            if path.len() >= 2 {
+                if let Some(PathSegment::Key(pk)) = path.get(path.len() - 2) {
+                    return truncate_chars(&format!("{pk}[{i}]"), 28);
+                }
+            }
+            format!("item[{i}]")
+        }
+        None => "root".to_string(),
+    }
+}
+
+fn compute_node_metrics(
+    title: &str,
+    rows: &[NodeRow],
+    is_single_value: bool,
+) -> (f32, f32, bool, f32) {
     if rows.is_empty() {
-        return (48.0, SINGLE_HEIGHT);
+        return (72.0, SINGLE_HEIGHT, false, 0.0);
+    }
+
+    let has_collapse_gutter = !is_single_value && rows.iter().any(|r| r.collapse_path.is_some());
+    let gutter_px = if has_collapse_gutter {
+        COLLAPSE_GUTTER_WIDTH
+    } else {
+        0.0
+    };
+
+    let mut key_col_width = 0.0_f32;
+    if !is_single_value {
+        for row in rows {
+            if let Some(k) = &row.key {
+                let k_w = (k.chars().count() as f32) * CHAR_WIDTH_MONO + KEY_VALUE_GAP;
+                if k_w > key_col_width {
+                    key_col_width = k_w;
+                }
+            }
+        }
+        key_col_width = key_col_width.min(MAX_ALIGNED_KEY_COL);
     }
 
     let mut max_line_px: f32 = 0.0;
     for row in rows {
         let clipped_val = truncate_chars(&row.display_value, 80);
-        let text_chars = match &row.key {
-            Some(k) => k.chars().count() + 2 + clipped_val.chars().count(),
-            None => clipped_val.chars().count(),
+        let key_w = match &row.key {
+            Some(k) => {
+                key_col_width.max((k.chars().count() as f32) * CHAR_WIDTH_MONO + KEY_VALUE_GAP)
+            }
+            None => 0.0,
         };
-        let mut extra = 0.0;
-        if row.collapse_path.is_some() {
-            extra += COLLAPSE_BUTTON_WIDTH;
+        let swatch_w = if row.color_swatch.is_some() {
+            COLOR_PREVIEW_WIDTH
+        } else {
+            0.0
+        };
+        let single_collapse_w = if is_single_value && row.collapse_path.is_some() {
+            COLLAPSE_GUTTER_WIDTH
+        } else {
+            0.0
+        };
+        let val_w = (clipped_val.chars().count() as f32) * CHAR_WIDTH_MONO;
+        let line_w = NODE_PAD_X * 2.0 + gutter_px + single_collapse_w + key_w + swatch_w + val_w;
+        if line_w > max_line_px {
+            max_line_px = line_w;
         }
-        if row.color_swatch.is_some() {
-            extra += COLOR_PREVIEW_WIDTH;
-        }
-        let w = (text_chars as f32) * CHAR_WIDTH_MONO + extra + HORIZONTAL_PADDING;
-        if w > max_line_px {
-            max_line_px = w;
+    }
+
+    if !is_single_value {
+        let count_hint = if rows.len() == 1 {
+            "1 key".len()
+        } else {
+            format!("{} keys", rows.len()).len()
+        };
+        let header_w =
+            NODE_PAD_X * 2.0 + ((title.chars().count() + count_hint + 3) as f32) * CHAR_WIDTH_PROP;
+        if header_w > max_line_px {
+            max_line_px = header_w;
         }
     }
 
@@ -142,9 +207,9 @@ fn compute_node_size(rows: &[NodeRow], is_single_value: bool) -> (f32, f32) {
     let height = if is_single_value {
         SINGLE_HEIGHT
     } else {
-        (rows.len() as f32) * ROW_HEIGHT
+        HEADER_HEIGHT + (rows.len() as f32) * ROW_HEIGHT
     };
-    (width, height)
+    (width, height, has_collapse_gutter, key_col_width)
 }
 
 struct PendingNode<'a> {
@@ -176,6 +241,7 @@ pub fn parse_graph(value: &Value) -> GraphData {
     while let Some(item) = stack.pop() {
         let id = next_node_id;
         next_node_id += 1;
+        let title = derive_node_title(&item.path);
 
         if let Some(pid) = item.parent_id {
             edges.push(EdgeData {
@@ -198,11 +264,15 @@ pub fn parse_graph(value: &Value) -> GraphData {
                     collapse_path: None,
                 };
                 let rows = vec![row];
-                let (width, height) = compute_node_size(&rows, true);
+                let (width, height, has_collapse_gutter, key_col_width) =
+                    compute_node_metrics(&title, &rows, true);
                 nodes.push(NodeData {
                     id,
                     parent_id: item.parent_id,
                     depth: item.depth,
+                    title,
+                    has_collapse_gutter,
+                    key_col_width,
                     rows,
                     is_single_value: true,
                     width,
@@ -319,11 +389,15 @@ pub fn parse_graph(value: &Value) -> GraphData {
                 }
 
                 let is_single = is_empty_obj;
-                let (width, height) = compute_node_size(&rows, is_single);
+                let (width, height, has_collapse_gutter, key_col_width) =
+                    compute_node_metrics(&title, &rows, is_single);
                 nodes.push(NodeData {
                     id,
                     parent_id: item.parent_id,
                     depth: item.depth,
+                    title,
+                    has_collapse_gutter,
+                    key_col_width,
                     rows,
                     is_single_value: is_single,
                     width,
@@ -346,11 +420,15 @@ pub fn parse_graph(value: &Value) -> GraphData {
                     is_url,
                     collapse_path: None,
                 }];
-                let (width, height) = compute_node_size(&rows, true);
+                let (width, height, has_collapse_gutter, key_col_width) =
+                    compute_node_metrics(&title, &rows, true);
                 nodes.push(NodeData {
                     id,
                     parent_id: item.parent_id,
                     depth: item.depth,
+                    title,
+                    has_collapse_gutter,
+                    key_col_width,
                     rows,
                     is_single_value: true,
                     width,
@@ -375,7 +453,8 @@ mod tests {
         let graph = parse_graph(&val);
         assert_eq!(graph.nodes.len(), 10);
         assert_eq!(graph.edges.len(), 9);
-        assert_eq!(graph.node(1).unwrap().id, 1);
+        assert_eq!(graph.node(1).unwrap().title, "root");
+        assert_eq!(graph.node(2).unwrap().title, "catalog[0]");
         assert_eq!(graph.node(10).unwrap().id, 10);
     }
 

@@ -1,7 +1,14 @@
-use crate::graph::{layout::LayoutResult, parser::ROW_HEIGHT, GraphData, PathSegment, RowKind};
-use crate::theme::ThemePalette;
+use crate::graph::{
+    layout::LayoutResult,
+    parser::{
+        CHAR_WIDTH_MONO, COLLAPSE_GUTTER_WIDTH, COLOR_PREVIEW_WIDTH, HEADER_HEIGHT, KEY_VALUE_GAP,
+        NODE_PAD_X,
+    },
+    GraphData, PathSegment, RowKind,
+};
+use crate::theme::{ThemePalette, MONO_FONT_BYTES};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-use eframe::egui::{self, Color32, FontFamily, Pos2, Rect};
+use eframe::egui::{Color32, Pos2, Rect};
 use image::{ImageFormat, Rgba, RgbaImage};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -168,12 +175,16 @@ fn push_escaped_xml(out: &mut String, s: &str) {
 
 fn row_value_color(kind: RowKind, palette: &ThemePalette) -> Color32 {
     match kind {
-        RowKind::Null => palette.node_null,
-        RowKind::Number => palette.node_integer,
-        RowKind::Bool(true) => palette.node_bool_true,
-        RowKind::Bool(false) => palette.node_bool_false,
-        RowKind::Object { .. } | RowKind::Array { .. } | RowKind::String => palette.node_value,
+        RowKind::Null => palette.syn_null,
+        RowKind::Number => palette.syn_number,
+        RowKind::Bool(_) => palette.syn_bool,
+        RowKind::Object { .. } | RowKind::Array { .. } => palette.text_muted,
+        RowKind::String => palette.syn_string,
     }
+}
+
+fn load_mono_font_bytes() -> Option<&'static [u8]> {
+    Some(MONO_FONT_BYTES)
 }
 
 fn truncate_display(s: &str, max_chars: usize) -> String {
@@ -218,14 +229,17 @@ pub fn render_graph_svg(
         svg.push_str("\" />\n");
     }
 
-    let _ = writeln!(svg, r#"  <g transform="translate({shift_x:.1},{shift_y:.1})">"#);
+    let _ = writeln!(
+        svg,
+        r#"  <g transform="translate({shift_x:.1},{shift_y:.1})">"#
+    );
 
     let mut edge_stroke_css = String::with_capacity(16);
-    write_css_color(&mut edge_stroke_css, palette.edge_stroke);
+    write_css_color(&mut edge_stroke_css, palette.edge_default);
     let mut lbl_bg_css = String::with_capacity(16);
-    write_css_color(&mut lbl_bg_css, bg.unwrap_or(palette.grid_bg));
+    write_css_color(&mut lbl_bg_css, bg.unwrap_or(palette.canvas));
     let mut lbl_fg_css = String::with_capacity(16);
-    write_css_color(&mut lbl_fg_css, palette.interactive_normal);
+    write_css_color(&mut lbl_fg_css, palette.text_muted);
 
     for edge in &layout.edges {
         if crop_to_region && !edge.bounds.intersects(filter_rect) {
@@ -233,20 +247,20 @@ pub fn render_graph_svg(
         }
         let _ = writeln!(
             svg,
-            r#"    <path d="M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}" fill="none" stroke="{edge_stroke_css}" stroke-width="1.5" stroke-linecap="round" />"#,
+            r#"    <path d="M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}" fill="none" stroke="{edge_stroke_css}" stroke-width="1.25" stroke-linecap="round" />"#,
             edge.p0.x, edge.p0.y, edge.p1.x, edge.p1.y, edge.p2.x, edge.p2.y, edge.p3.x, edge.p3.y
         );
         if let Some(lbl) = &edge.label {
-            let approx_w = (lbl.chars().count() as f32) * 7.0 + 10.0;
+            let approx_w = (lbl.chars().count() as f32) * 6.8 + 10.0;
             let _ = writeln!(
                 svg,
-                r#"    <rect x="{:.1}" y="{:.1}" width="{approx_w:.1}" height="18" rx="4" fill="{lbl_bg_css}" />"#,
+                r#"    <rect x="{:.1}" y="{:.1}" width="{approx_w:.1}" height="17" rx="4" fill="{lbl_bg_css}" />"#,
                 edge.label_pos.x - approx_w * 0.5,
-                edge.label_pos.y - 9.0
+                edge.label_pos.y - 8.5
             );
             let _ = write!(
                 svg,
-                r#"    <text x="{:.1}" y="{:.1}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="11" fill="{lbl_fg_css}">"#,
+                r#"    <text x="{:.1}" y="{:.1}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="10.5" fill="{lbl_fg_css}">"#,
                 edge.label_pos.x, edge.label_pos.y
             );
             push_escaped_xml(&mut svg, lbl);
@@ -254,16 +268,18 @@ pub fn render_graph_svg(
         }
     }
 
-    let mut shadow_css = String::with_capacity(24);
-    write_css_color(&mut shadow_css, palette.node_shadow);
     let mut fill_css = String::with_capacity(16);
-    write_css_color(&mut fill_css, palette.node_fill);
+    write_css_color(&mut fill_css, palette.node_bg);
+    let mut hdr_css = String::with_capacity(16);
+    write_css_color(&mut hdr_css, palette.node_header_bg);
     let mut stroke_css = String::with_capacity(16);
-    write_css_color(&mut stroke_css, palette.node_stroke);
+    write_css_color(&mut stroke_css, palette.node_border);
     let mut divider_css = String::with_capacity(16);
     write_css_color(&mut divider_css, palette.node_divider);
     let mut key_css = String::with_capacity(16);
-    write_css_color(&mut key_css, palette.node_key);
+    write_css_color(&mut key_css, palette.syn_key);
+    let mut title_css = String::with_capacity(16);
+    write_css_color(&mut title_css, palette.text_secondary);
 
     for &nid in &layout.visible_nodes {
         let (Some(node), Some(rect)) = (graph.node(nid), layout.rect_of(nid)) else {
@@ -279,18 +295,58 @@ pub fn render_graph_svg(
 
         let _ = writeln!(
             svg,
-            r#"    <rect x="{:.1}" y="{:.1}" width="{w:.1}" height="{h:.1}" rx="5" fill="{shadow_css}" />"#,
-            x + 2.0,
-            y + 2.0
+            r#"    <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="6" fill="{fill_css}" stroke="{stroke_css}" stroke-width="1" />"#
         );
-        let _ = writeln!(
-            svg,
-            r#"    <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="5" fill="{fill_css}" stroke="{stroke_css}" stroke-width="1" />"#
-        );
+
+        if node.has_header() {
+            let _ = writeln!(
+                svg,
+                r#"    <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="5" fill="{hdr_css}" />"#,
+                x + 0.5,
+                y + 0.5,
+                w - 1.0,
+                HEADER_HEIGHT - 1.0
+            );
+            let _ = writeln!(
+                svg,
+                r#"    <line x1="{x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{divider_css}" stroke-width="1" />"#,
+                y + HEADER_HEIGHT,
+                x + w,
+                y + HEADER_HEIGHT
+            );
+            let _ = write!(
+                svg,
+                r#"    <text x="{:.1}" y="{:.1}" dominant-baseline="central" font-family="sans-serif" font-size="11.5" font-weight="500" fill="{title_css}">"#,
+                x + NODE_PAD_X,
+                y + HEADER_HEIGHT * 0.5
+            );
+            push_escaped_xml(&mut svg, &node.title);
+            svg.push_str("</text>\n");
+
+            let cnt_label = if node.rows.len() == 1 {
+                "1 key".to_string()
+            } else {
+                format!("{} keys", node.rows.len())
+            };
+            let _ = writeln!(
+                svg,
+                r#"    <text x="{:.1}" y="{:.1}" text-anchor="end" dominant-baseline="central" font-family="sans-serif" font-size="10.5" fill="{lbl_fg_css}">{cnt_label}</text>"#,
+                x + w - NODE_PAD_X,
+                y + HEADER_HEIGHT * 0.5
+            );
+        }
+
+        let gutter_x = x + NODE_PAD_X;
+        let key_start_x = gutter_x
+            + if node.has_collapse_gutter {
+                COLLAPSE_GUTTER_WIDTH
+            } else {
+                0.0
+            };
 
         for (idx, row) in node.rows.iter().enumerate() {
             if !node.is_single_value && idx + 1 < node.rows.len() {
-                let dy = y + ((idx + 1) as f32) * ROW_HEIGHT;
+                let dy = node.row_top_y(rect, idx + 1);
                 let _ = writeln!(
                     svg,
                     r#"    <line x1="{x:.1}" y1="{dy:.1}" x2="{:.1}" y2="{dy:.1}" stroke="{divider_css}" stroke-width="1" />"#,
@@ -298,54 +354,49 @@ pub fn render_graph_svg(
                 );
             }
 
-            let row_mid_y = if node.is_single_value {
-                y + h * 0.5
-            } else {
-                y + (idx as f32 + 0.5) * ROW_HEIGHT
-            };
-            let mut cursor_x = x + 10.0;
-
+            let row_mid_y = node.row_center_y(rect, idx);
             let is_collapsed = row
                 .collapse_path
                 .as_ref()
                 .map(|p| collapsed.contains(p))
                 .unwrap_or(false);
+
             if row.collapse_path.is_some() {
                 let _ = writeln!(
                     svg,
-                    r#"    <rect x="{cursor_x:.1}" y="{:.1}" width="14" height="14" rx="3" fill="none" stroke="{divider_css}" stroke-width="1" />"#,
-                    row_mid_y - 7.0
+                    r#"    <rect x="{gutter_x:.1}" y="{:.1}" width="13" height="13" rx="3" fill="none" stroke="{stroke_css}" stroke-width="1" />"#,
+                    row_mid_y - 6.5
                 );
                 let _ = writeln!(
                     svg,
-                    r#"    <text x="{:.1}" y="{row_mid_y:.1}" text-anchor="middle" dominant-baseline="central" font-size="11" fill="{lbl_fg_css}">{}</text>"#,
-                    cursor_x + 7.0,
+                    r#"    <text x="{:.1}" y="{row_mid_y:.1}" text-anchor="middle" dominant-baseline="central" font-size="10.5" fill="{lbl_fg_css}">{}</text>"#,
+                    gutter_x + 6.5,
                     if is_collapsed { "+" } else { "-" }
                 );
-                cursor_x += 20.0;
             }
 
+            let mut val_x = key_start_x;
             if let Some(k) = &row.key {
-                let k_w = ((k.chars().count() + 2) as f32) * 7.25;
                 let _ = write!(
                     svg,
-                    r#"    <text x="{cursor_x:.1}" y="{row_mid_y:.1}" dominant-baseline="central" fill="{key_css}">"#
+                    r#"    <text x="{key_start_x:.1}" y="{row_mid_y:.1}" dominant-baseline="central" fill="{key_css}">"#
                 );
                 push_escaped_xml(&mut svg, k);
-                svg.push_str(": </text>\n");
-                cursor_x += k_w;
+                svg.push_str("</text>\n");
+                let actual_kw = (k.chars().count() as f32) * CHAR_WIDTH_MONO + KEY_VALUE_GAP;
+                val_x = key_start_x + node.key_col_width.max(actual_kw);
             }
 
             if let Some(swatch) = row.color_swatch {
                 let _ = write!(
                     svg,
-                    r#"    <rect x="{cursor_x:.1}" y="{:.1}" width="12" height="12" rx="3" fill=""#,
-                    row_mid_y - 6.0
+                    r#"    <rect x="{val_x:.1}" y="{:.1}" width="11" height="11" rx="3" fill=""#,
+                    row_mid_y - 5.5
                 );
                 write_css_color(&mut svg, swatch);
                 svg.push_str(r#"" stroke="rgba(128,128,128,0.4)" />"#);
                 svg.push('\n');
-                cursor_x += 18.0;
+                val_x += COLOR_PREVIEW_WIDTH;
             }
 
             let val_text = if is_collapsed {
@@ -360,7 +411,7 @@ pub fn render_graph_svg(
 
             let _ = write!(
                 svg,
-                r#"    <text x="{cursor_x:.1}" y="{row_mid_y:.1}" dominant-baseline="central" fill=""#
+                r#"    <text x="{val_x:.1}" y="{row_mid_y:.1}" dominant-baseline="central" fill=""#
             );
             write_css_color(&mut svg, row_value_color(row.kind, palette));
             svg.push_str("\">");
@@ -371,18 +422,6 @@ pub fn render_graph_svg(
 
     svg.push_str("  </g>\n</svg>\n");
     svg
-}
-
-fn load_mono_font_bytes() -> Option<Vec<u8>> {
-    let defs = egui::FontDefinitions::default();
-    if let Some(family_fonts) = defs.families.get(&FontFamily::Monospace) {
-        for name in family_fonts {
-            if let Some(data) = defs.font_data.get(name) {
-                return Some(data.font.to_vec());
-            }
-        }
-    }
-    defs.font_data.values().next().map(|d| d.font.to_vec())
 }
 
 #[inline]
@@ -492,9 +531,10 @@ fn draw_filled_rounded_rect(
             let dist = if dx > 0.0 && dy > 0.0 {
                 (dx * dx + dy * dy).sqrt() - rad
             } else {
-                (cx - x).max(0.0).min(x + w - cx)
+                -(cx - x)
+                    .max(0.0)
+                    .min(x + w - cx)
                     .min((cy - y).max(0.0).min(y + h - cy))
-                    * -1.0
             };
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 && cx >= x - 1.0 && cx <= x + w + 1.0 && cy >= y - 1.0 && cy <= y + h + 1.0
@@ -505,6 +545,7 @@ fn draw_filled_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_stroke_rounded_rect(
     img: &mut RgbaImage,
     x: f32,
@@ -525,12 +566,15 @@ fn draw_stroke_rounded_rect(
 
     for py in min_y..max_y {
         let cy = py as f32 + 0.5;
-        let near_top_or_bot = (cy - y).abs() <= margin + rad || (cy - (y + h)).abs() <= margin + rad;
+        let near_top_or_bot =
+            (cy - y).abs() <= margin + rad || (cy - (y + h)).abs() <= margin + rad;
         if !near_top_or_bot {
             // Only left and right vertical edges intersect this row
             for px in [
-                (x - margin).floor().max(0.0) as i32..=(x + margin).ceil().min(img.width() as f32) as i32,
-                (x + w - margin).floor().max(0.0) as i32..=(x + w + margin).ceil().min(img.width() as f32) as i32,
+                (x - margin).floor().max(0.0) as i32
+                    ..=(x + margin).ceil().min(img.width() as f32) as i32,
+                (x + w - margin).floor().max(0.0) as i32
+                    ..=(x + w + margin).ceil().min(img.width() as f32) as i32,
             ]
             .into_iter()
             .flatten()
@@ -593,6 +637,7 @@ fn draw_line_aa(img: &mut RgbaImage, p0: Pos2, p1: Pos2, thickness: f32, color: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text_line(
     img: &mut RgbaImage,
     font: &FontRef<'_>,
@@ -636,6 +681,7 @@ fn draw_text_line(
     caret
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_graph_rgba(
     graph: &GraphData,
     layout: &LayoutResult,
@@ -647,7 +693,7 @@ pub fn render_graph_rgba(
     scope: ExportScope,
 ) -> Result<RgbaImage, String> {
     let font_bytes = load_mono_font_bytes().ok_or("No embedded font available")?;
-    let font = FontRef::try_from_slice(&font_bytes).map_err(|e| format!("Font error: {e}"))?;
+    let font = FontRef::try_from_slice(font_bytes).map_err(|e| format!("Font error: {e}"))?;
 
     let region = resolve_export_region(layout, viewport_world, scope);
     let pad = 32.0_f32;
@@ -663,11 +709,8 @@ pub fn render_graph_rgba(
     let img_w = (raw_w * scale).ceil() as u32;
     let img_h = (raw_h * scale).ceil() as u32;
     let fill = bg.unwrap_or(Color32::TRANSPARENT);
-    let mut img = RgbaImage::from_pixel(
-        img_w,
-        img_h,
-        Rgba([fill.r(), fill.g(), fill.b(), fill.a()]),
-    );
+    let mut img =
+        RgbaImage::from_pixel(img_w, img_h, Rgba([fill.r(), fill.g(), fill.b(), fill.a()]));
 
     let filter_rect = region.expand(80.0);
     let crop_to_region = scope == ExportScope::CurrentViewport && viewport_world.is_some();
@@ -685,16 +728,16 @@ pub fn render_graph_rgba(
             let cur = pt(crate::graph::layout::cubic_bezier(
                 edge.p0, edge.p1, edge.p2, edge.p3, t,
             ));
-            draw_line_aa(&mut img, prev, cur, 1.5 * scale, palette.edge_stroke);
+            draw_line_aa(&mut img, prev, cur, 1.25 * scale, palette.edge_default);
             prev = cur;
         }
         if let Some(lbl) = &edge.label {
             let lp = pt(edge.label_pos);
-            let px_sz = 11.5 * scale;
-            let text_w = (lbl.chars().count() as f32) * (6.9 * scale);
+            let px_sz = 11.0 * scale;
+            let text_w = (lbl.chars().count() as f32) * (6.7 * scale);
             let pill_w = text_w + 10.0 * scale;
-            let pill_h = 18.0 * scale;
-            let pill_bg = bg.unwrap_or(palette.grid_bg);
+            let pill_h = 17.0 * scale;
+            let pill_bg = bg.unwrap_or(palette.canvas);
             draw_filled_rounded_rect(
                 &mut img,
                 lp.x - pill_w * 0.5,
@@ -711,13 +754,14 @@ pub fn render_graph_rgba(
                 lp.x - text_w * 0.5,
                 lp.y + px_sz * 0.34,
                 px_sz,
-                palette.interactive_normal,
+                palette.text_muted,
                 img_w as f32,
             );
         }
     }
 
-    let px_sz = 13.0 * scale;
+    let px_sz = 12.5 * scale;
+    let hdr_px = 11.5 * scale;
     for &nid in &layout.visible_nodes {
         let (Some(node), Some(rect)) = (graph.node(nid), layout.rect_of(nid)) else {
             continue;
@@ -729,18 +773,38 @@ pub fn render_graph_rgba(
         let ny = (rect.min.y + offset.y) * scale;
         let nw = rect.width() * scale;
         let nh = rect.height() * scale;
-        let rad = 5.0 * scale;
+        let rad = 6.0 * scale;
 
-        draw_filled_rounded_rect(
-            &mut img,
-            nx + 2.0 * scale,
-            ny + 2.0 * scale,
-            nw,
-            nh,
-            rad,
-            palette.node_shadow,
-        );
-        draw_filled_rounded_rect(&mut img, nx, ny, nw, nh, rad, palette.node_fill);
+        draw_filled_rounded_rect(&mut img, nx, ny, nw, nh, rad, palette.node_bg);
+        if node.has_header() {
+            let hh = HEADER_HEIGHT * scale;
+            draw_filled_rounded_rect(
+                &mut img,
+                nx + 1.0,
+                ny + 1.0,
+                (nw - 2.0).max(1.0),
+                hh,
+                (rad - 1.0).max(2.0),
+                palette.node_header_bg,
+            );
+            draw_line_aa(
+                &mut img,
+                Pos2::new(nx + 1.0, ny + hh),
+                Pos2::new(nx + nw - 1.0, ny + hh),
+                1.0 * scale,
+                palette.node_divider,
+            );
+            draw_text_line(
+                &mut img,
+                &font,
+                &node.title,
+                nx + NODE_PAD_X * scale,
+                ny + hh * 0.5 + hdr_px * 0.34,
+                hdr_px,
+                palette.text_secondary,
+                nx + nw - 48.0 * scale,
+            );
+        }
         draw_stroke_rounded_rect(
             &mut img,
             nx,
@@ -749,12 +813,20 @@ pub fn render_graph_rgba(
             nh,
             rad,
             1.0 * scale,
-            palette.node_stroke,
+            palette.node_border,
         );
+
+        let gutter_x = nx + NODE_PAD_X * scale;
+        let key_start_x = gutter_x
+            + if node.has_collapse_gutter {
+                COLLAPSE_GUTTER_WIDTH * scale
+            } else {
+                0.0
+            };
 
         for (idx, row) in node.rows.iter().enumerate() {
             if !node.is_single_value && idx + 1 < node.rows.len() {
-                let div_y = ny + ((idx + 1) as f32) * ROW_HEIGHT * scale;
+                let div_y = (node.row_top_y(rect, idx + 1) + offset.y) * scale;
                 draw_line_aa(
                     &mut img,
                     Pos2::new(nx + 1.0, div_y),
@@ -764,13 +836,8 @@ pub fn render_graph_rgba(
                 );
             }
 
-            let row_mid_y = if node.is_single_value {
-                ny + nh * 0.5
-            } else {
-                ny + (idx as f32 + 0.5) * ROW_HEIGHT * scale
-            };
+            let row_mid_y = (node.row_center_y(rect, idx) + offset.y) * scale;
             let baseline_y = row_mid_y + px_sz * 0.34;
-            let mut cursor_x = nx + 10.0 * scale;
             let max_x = nx + nw - 8.0 * scale;
 
             let is_collapsed = row
@@ -780,9 +847,9 @@ pub fn render_graph_rgba(
                 .unwrap_or(false);
 
             if row.collapse_path.is_some() {
-                let bx = cursor_x;
-                let by = row_mid_y - 7.0 * scale;
-                let bs = 14.0 * scale;
+                let bx = gutter_x;
+                let bs = 12.0 * scale;
+                let by = row_mid_y - bs * 0.5;
                 draw_stroke_rounded_rect(
                     &mut img,
                     bx,
@@ -791,55 +858,56 @@ pub fn render_graph_rgba(
                     bs,
                     3.0 * scale,
                     1.0 * scale,
-                    palette.node_divider,
+                    palette.node_border,
                 );
                 let cx = bx + bs * 0.5;
                 let cy = by + bs * 0.5;
                 draw_line_aa(
                     &mut img,
-                    Pos2::new(cx - 3.5 * scale, cy),
-                    Pos2::new(cx + 3.5 * scale, cy),
-                    1.3 * scale,
-                    palette.interactive_normal,
+                    Pos2::new(cx - 3.0 * scale, cy),
+                    Pos2::new(cx + 3.0 * scale, cy),
+                    1.2 * scale,
+                    palette.text_muted,
                 );
                 if is_collapsed {
                     draw_line_aa(
                         &mut img,
-                        Pos2::new(cx, cy - 3.5 * scale),
-                        Pos2::new(cx, cy + 3.5 * scale),
-                        1.3 * scale,
-                        palette.interactive_normal,
+                        Pos2::new(cx, cy - 3.0 * scale),
+                        Pos2::new(cx, cy + 3.0 * scale),
+                        1.2 * scale,
+                        palette.text_muted,
                     );
                 }
-                cursor_x += 20.0 * scale;
             }
 
+            let mut val_x = key_start_x;
             if let Some(k) = &row.key {
-                let k_txt = format!("{k}: ");
-                cursor_x = draw_text_line(
+                draw_text_line(
                     &mut img,
                     &font,
-                    &k_txt,
-                    cursor_x,
+                    k,
+                    key_start_x,
                     baseline_y,
                     px_sz,
-                    palette.node_key,
+                    palette.syn_key,
                     max_x,
                 );
+                let actual_kw = (k.chars().count() as f32) * CHAR_WIDTH_MONO + KEY_VALUE_GAP;
+                val_x = key_start_x + node.key_col_width.max(actual_kw) * scale;
             }
 
             if let Some(swatch) = row.color_swatch {
-                let sw = 12.0 * scale;
+                let sw = 11.0 * scale;
                 draw_filled_rounded_rect(
                     &mut img,
-                    cursor_x,
+                    val_x,
                     row_mid_y - sw * 0.5,
                     sw,
                     sw,
                     3.0 * scale,
                     swatch,
                 );
-                cursor_x += 17.0 * scale;
+                val_x += COLOR_PREVIEW_WIDTH * scale;
             }
 
             let val_text = if is_collapsed {
@@ -856,7 +924,7 @@ pub fn render_graph_rgba(
                 &mut img,
                 &font,
                 &val_text,
-                cursor_x,
+                val_x,
                 baseline_y,
                 px_sz,
                 row_value_color(row.kind, palette),
@@ -909,7 +977,7 @@ pub fn encode_export_bytes(
             Ok((buf, "image/png"))
         }
         ExportFormat::Jpeg => {
-            let bg_for_jpeg = bg.unwrap_or(palette.grid_bg);
+            let bg_for_jpeg = bg.unwrap_or(palette.canvas);
             let rgba = render_graph_rgba(
                 graph,
                 layout,
@@ -1027,7 +1095,10 @@ mod tests {
             &palette,
             Some(Color32::WHITE),
             2.0,
-            Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(400.0, 300.0))),
+            Some(Rect::from_min_size(
+                Pos2::ZERO,
+                eframe::egui::Vec2::new(400.0, 300.0),
+            )),
             ExportScope::CurrentViewport,
         )
         .unwrap();

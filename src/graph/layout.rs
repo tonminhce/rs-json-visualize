@@ -1,14 +1,15 @@
-use super::{parser::ROW_HEIGHT, GraphData, LayoutDirection, PathSegment};
+use super::{GraphData, LayoutDirection, PathSegment};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
 use web_time::Instant;
 
-const CROSS_GAP: f32 = 24.0;
-const MAIN_GAP: f32 = 96.0;
+const CROSS_GAP: f32 = 20.0;
+const MAIN_GAP: f32 = 88.0;
 const SPATIAL_CELL_SIZE: f32 = 512.0;
 
 #[derive(Clone, Debug)]
 pub struct LayoutEdge {
+    pub from: usize,
     pub to: usize,
     pub p0: Pos2,
     pub p1: Pos2,
@@ -34,7 +35,11 @@ impl SpatialIndex {
         (min_cx, max_cx, min_cy, max_cy)
     }
 
-    pub fn build(visible_nodes: &[usize], positions: &[Option<Rect>], edges: &[LayoutEdge]) -> Self {
+    pub fn build(
+        visible_nodes: &[usize],
+        positions: &[Option<Rect>],
+        edges: &[LayoutEdge],
+    ) -> Self {
         let mut node_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for &nid in visible_nodes {
             if let Some(rect) = positions.get(nid).and_then(|r| *r) {
@@ -66,7 +71,7 @@ impl SpatialIndex {
     pub fn query_nodes(
         &self,
         world_rect: Rect,
-        seen: &mut Vec<u32>,
+        seen: &mut [u32],
         stamp: u32,
         out: &mut Vec<usize>,
     ) {
@@ -89,7 +94,7 @@ impl SpatialIndex {
     pub fn query_edges(
         &self,
         world_rect: Rect,
-        seen: &mut Vec<u32>,
+        seen: &mut [u32],
         stamp: u32,
         out: &mut Vec<usize>,
     ) {
@@ -426,11 +431,13 @@ pub fn compute_layout(
     // 7. Build cubic Bézier edges + bounding boxes.
     let mut layout_edges = Vec::with_capacity(visible_edges.len());
     for (from, to, from_row_idx, label) in visible_edges {
-        let (Some(from_rect), Some(to_rect)) = (raw_positions[from], raw_positions[to]) else {
+        let (Some(from_node), Some(from_rect), Some(to_rect)) =
+            (graph.node(from), raw_positions[from], raw_positions[to])
+        else {
             continue;
         };
         let row_anchor_y = match from_row_idx {
-            Some(row_idx) => from_rect.min.y + (row_idx as f32 + 0.5) * ROW_HEIGHT,
+            Some(row_idx) => from_node.row_center_y(from_rect, row_idx),
             None => from_rect.center().y,
         };
 
@@ -439,25 +446,45 @@ pub fn compute_layout(
                 let p0 = Pos2::new(from_rect.max.x, row_anchor_y);
                 let p3 = Pos2::new(to_rect.min.x, to_rect.center().y);
                 let dx = ((p3.x - p0.x) * 0.5).max(24.0);
-                (p0, Pos2::new(p0.x + dx, p0.y), Pos2::new(p3.x - dx, p3.y), p3)
+                (
+                    p0,
+                    Pos2::new(p0.x + dx, p0.y),
+                    Pos2::new(p3.x - dx, p3.y),
+                    p3,
+                )
             }
             LayoutDirection::Left => {
                 let p0 = Pos2::new(from_rect.min.x, row_anchor_y);
                 let p3 = Pos2::new(to_rect.max.x, to_rect.center().y);
                 let dx = ((p0.x - p3.x) * 0.5).max(24.0);
-                (p0, Pos2::new(p0.x - dx, p0.y), Pos2::new(p3.x + dx, p3.y), p3)
+                (
+                    p0,
+                    Pos2::new(p0.x - dx, p0.y),
+                    Pos2::new(p3.x + dx, p3.y),
+                    p3,
+                )
             }
             LayoutDirection::Down => {
                 let p0 = Pos2::new(from_rect.center().x, from_rect.max.y);
                 let p3 = Pos2::new(to_rect.center().x, to_rect.min.y);
                 let dy = ((p3.y - p0.y) * 0.5).max(24.0);
-                (p0, Pos2::new(p0.x, p0.y + dy), Pos2::new(p3.x, p3.y - dy), p3)
+                (
+                    p0,
+                    Pos2::new(p0.x, p0.y + dy),
+                    Pos2::new(p3.x, p3.y - dy),
+                    p3,
+                )
             }
             LayoutDirection::Up => {
                 let p0 = Pos2::new(from_rect.center().x, from_rect.min.y);
                 let p3 = Pos2::new(to_rect.center().x, to_rect.max.y);
                 let dy = ((p0.y - p3.y) * 0.5).max(24.0);
-                (p0, Pos2::new(p0.x, p0.y - dy), Pos2::new(p3.x, p3.y + dy), p3)
+                (
+                    p0,
+                    Pos2::new(p0.x, p0.y - dy),
+                    Pos2::new(p3.x, p3.y + dy),
+                    p3,
+                )
             }
         };
 
@@ -473,6 +500,7 @@ pub fn compute_layout(
         );
         let label_pos = cubic_bezier(p0, p1, p2, p3, 0.5);
         layout_edges.push(LayoutEdge {
+            from,
             to,
             p0,
             p1,
@@ -593,5 +621,71 @@ mod tests {
             &mut out,
         );
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn handles_unicode_values_and_header_metrics() {
+        let val = serde_json::json!({
+            "título": "Xin chào thế giới 🚀",
+            "日本語": { "キー": "値", "数量": 42 },
+            "items": [{ "label": "café" }]
+        });
+        let graph = parse_graph(&val);
+        let collapsed = HashSet::new();
+        let layout = compute_layout(&graph, &collapsed, LayoutDirection::Right);
+        assert_eq!(layout.visible_nodes.len(), graph.nodes.len());
+        let root_node = graph.node(1).unwrap();
+        assert!(root_node.has_header());
+        assert_eq!(root_node.title, "root");
+        let root_rect = layout.rect_of(1).unwrap();
+        assert!(
+            root_node.row_center_y(root_rect, 0)
+                > root_rect.min.y + super::super::parser::HEADER_HEIGHT
+        );
+    }
+
+    #[test]
+    fn perf_benchmark_scales_100_to_15000() {
+        use crate::graph::collect_auto_collapse_paths;
+
+        for item_count in [33_usize, 333, 1666, 5000] {
+            let items: Vec<Value> = (0..item_count)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": i,
+                        "name": format!("Node-{i}"),
+                        "meta": { "active": i % 2 == 0, "score": i * 3 },
+                        "tags": { "primary": "alpha", "secondary": "beta" }
+                    })
+                })
+                .collect();
+            let val = serde_json::json!({ "items": items });
+
+            let t_parse = Instant::now();
+            let graph = parse_graph(&val);
+            let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+            let empty_collapsed = HashSet::new();
+            let layout_unlim = compute_layout(&graph, &empty_collapsed, LayoutDirection::Right);
+            assert_eq!(layout_unlim.visible_nodes.len(), graph.nodes.len());
+
+            let auto_collapsed = if graph.nodes.len() > 1500 {
+                collect_auto_collapse_paths(&graph, if graph.nodes.len() > 4000 { 1 } else { 2 })
+            } else {
+                HashSet::new()
+            };
+            let layout_auto = compute_layout(&graph, &auto_collapsed, LayoutDirection::Right);
+            assert!(layout_auto.visible_nodes.len() <= graph.nodes.len());
+
+            println!(
+                "BENCH nodes={} parse_ms={:.3} unlimited_layout_ms={:.3} (vis={}) auto_collapse_layout_ms={:.3} (vis={})",
+                graph.nodes.len(),
+                parse_ms,
+                layout_unlim.layout_ms,
+                layout_unlim.visible_nodes.len(),
+                layout_auto.layout_ms,
+                layout_auto.visible_nodes.len()
+            );
+        }
     }
 }
